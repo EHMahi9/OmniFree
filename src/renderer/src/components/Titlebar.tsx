@@ -1,5 +1,6 @@
 import React from 'react';
-import { Logo } from './Logo';
+import { OmniFreeLogo } from './brand/OmniFreeLogo';
+import { CreatorSignature } from './brand/CreatorSignature';
 import type { OrchestratorSessionState, ProviderId } from '../../../shared/types';
 
 interface TitlebarProps {
@@ -10,6 +11,8 @@ interface TitlebarProps {
   onClearSession?: (id: ProviderId) => void;
   onToggleShowcase?: () => void;
   onOpenGlossary?: () => void;
+  developerMode?: boolean;
+  onToggleDeveloperMode?: () => void;
 }
 
 export const Titlebar: React.FC<TitlebarProps> = ({
@@ -20,7 +23,10 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   onClearSession,
   onToggleShowcase,
   onOpenGlossary,
+  developerMode = false,
+  onToggleDeveloperMode,
 }) => {
+  void developerMode;
   const { providerStates, cliTool } = session;
 
   const getStatusTitle = (id: ProviderId, name: string) => {
@@ -37,9 +43,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
 
   return (
     <header className="titlebar">
-      <div className="titlebar-brand">
-        <Logo size={22} />
-        <span>Multi-AI Autonomous Development Controller</span>
+      <div className="titlebar-brand" style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+        <OmniFreeLogo size={22} showLockup={true} />
+        <CreatorSignature />
       </div>
 
       <div className="model-status-strip">
@@ -105,6 +111,22 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         >
           Glossary
         </div>
+        {onToggleDeveloperMode && (
+          <div
+            className="model-pill"
+            style={{
+              cursor: 'pointer',
+              background: 'rgba(59, 130, 246, 0.2)',
+              borderColor: '#3b82f6',
+              color: '#93c5fd',
+              fontWeight: 600,
+            }}
+            onClick={onToggleDeveloperMode}
+            title="Click to switch to Modern Multi-AI Council Chat UI"
+          >
+            Modern Council
+          </div>
+        )}
         {onToggleTheme && (
           <div
             className="model-pill"

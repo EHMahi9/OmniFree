@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import type { OrchestratorSessionState, ProviderId } from '../../../shared/types';
+import { CockpitPanel } from './CockpitPanel';
 
 interface ExecutionPanelProps {
   session: OrchestratorSessionState;
@@ -15,7 +16,7 @@ interface ExecutionPanelProps {
   onOpenGlossaryTerm?: (termId: string) => void;
 }
 
-type TabKey = 'decision' | 'evidence' | 'review' | 'terminal' | 'sqat';
+type TabKey = 'cockpit' | 'decision' | 'evidence' | 'review' | 'terminal' | 'sqat';
 
 export const ExecutionPanel: React.FC<ExecutionPanelProps> = ({
   session,
@@ -30,7 +31,7 @@ export const ExecutionPanel: React.FC<ExecutionPanelProps> = ({
   onRejectCorrection,
   onOpenGlossaryTerm,
 }) => {
-  const [activeTab, setActiveTab] = useState<TabKey>('terminal');
+  const [activeTab, setActiveTab] = useState<TabKey>('cockpit');
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const [showBeginnerExplainer, setShowBeginnerExplainer] = useState<boolean>(true);
   const [sessionsDrawerOpen, setSessionsDrawerOpen] = useState<boolean>(false);
@@ -45,6 +46,15 @@ export const ExecutionPanel: React.FC<ExecutionPanelProps> = ({
   return (
     <section className="execution-column">
       <nav className="nav-tabs">
+        <div
+          className={`nav-tab ${activeTab === 'cockpit' ? 'active' : ''}`}
+          onClick={() => setActiveTab('cockpit')}
+          style={{
+            fontWeight: 700,
+          }}
+        >
+          Cockpit
+        </div>
         <div
           className={`nav-tab ${activeTab === 'decision' ? 'active' : ''}`}
           onClick={() => setActiveTab('decision')}
@@ -76,11 +86,18 @@ export const ExecutionPanel: React.FC<ExecutionPanelProps> = ({
             fontWeight: 700,
           }}
         >
-          SQAT Quality Gate (90 Tests)
+          SQAT Quality Gate (126 Tests)
         </div>
       </nav>
 
       <div className="tab-content">
+        {activeTab === 'cockpit' && (
+          <CockpitPanel
+            session={session}
+            onOpenLogin={onOpenLogin}
+            onCheckStatus={onCheckStatus}
+          />
+        )}
         {activeTab === 'decision' && (
           <div className="card antigravity" style={{ overflowY: 'auto', maxHeight: 'calc(100vh - 290px)' }}>
             {session.decisionPacket ? (
