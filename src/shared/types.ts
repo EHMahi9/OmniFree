@@ -20,6 +20,94 @@ export type PipelineStage =
   | 'failed';
 
 export type ProviderId = 'chatgpt' | 'gemini' | 'deepseek' | 'claude';
+export type OmniEngine =
+  | 'council_pro'
+  | 'ollama'
+  | `ollama:${string}`
+  | 'llama70b'
+  | 'qwencoder'
+  | 'deepseek_r1'
+  | 'gpt-oss-120b'
+  | 'gpt-oss-20b'
+  | 'nemotron-ultra'
+  | 'gemma-31b'
+  | 'qwen3-coder'
+  | 'deepseek-r1-0528'
+  | 'deepseek-v4-flash';
+
+export type RoutingPolicy = 'local_only' | 'free_cloud' | 'paid_cloud';
+export type RuntimeProvider = 'groq' | 'openrouter' | 'ollama';
+
+export interface OllamaModelInfo {
+  id: string;
+  name: string;
+  sizeBytes?: number;
+  parameterSize?: string;
+  quantization?: string;
+  family?: string;
+}
+
+export interface OllamaStatus {
+  ok: boolean;
+  baseUrl: string;
+  models: OllamaModelInfo[];
+  error?: string;
+}
+
+export interface WorkspaceTreeEntry {
+  relativePath: string;
+  name: string;
+  sizeBytes: number;
+  extension: string;
+}
+
+export interface WorkspaceProjectSummary {
+  rootPath: string;
+  name: string;
+  indexedFiles: number;
+  skippedFiles: number;
+  indexedAt: string;
+}
+
+export interface WorkspaceCitation {
+  id: string;
+  relativePath: string;
+  absolutePath: string;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+  score?: number;
+  sourceType: 'attachment' | 'search';
+}
+
+export interface WorkspaceSearchResult {
+  rootPath: string;
+  totalIndexedFiles: number;
+  citations: WorkspaceCitation[];
+  contextPreview?: string;
+}
+
+export type ArtifactKind = 'markdown' | 'table' | 'diff' | 'code';
+
+export interface ArtifactVersion {
+  versionId: string;
+  timestamp: string;
+  content: string;
+  note?: string;
+}
+
+export interface WorkspaceArtifact {
+  id: string;
+  sessionId: string;
+  turnId?: string;
+  title: string;
+  kind: ArtifactKind;
+  language?: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+  versions: ArtifactVersion[];
+}
 
 export type ProviderStatusType =
   | 'not_configured'
@@ -252,6 +340,178 @@ export interface AppMetadata {
 }
 
 // Minimal, typed IPC Contract exposed via contextBridge
+export type ConsensusDepthMode = 'fast' | 'deep';
+
+export interface ModelContribution {
+  providerId: ProviderId;
+  name: string;
+  response: string;
+  score?: number;
+  critique?: string;
+  latencyMs: number;
+}
+
+export interface CouncilTurn {
+  id: string;
+  runId?: string;
+  sessionId?: string;
+  engine?: OmniEngine;
+  routingPolicy?: RoutingPolicy;
+  resolvedModelLabel?: string;
+  resolvedProvider?: RuntimeProvider;
+  timestamp: string;
+  userPrompt: string;
+  depthMode: ConsensusDepthMode;
+  leadModel: ProviderId;
+  masterAnswer: string;
+  consensusScore: number;
+  quorum: string;
+  contributions: ModelContribution[];
+  citations?: WorkspaceCitation[];
+  attachments?: string[];
+  contextPreview?: string;
+  reviewerDiff?: string[];
+  uncertainties?: string[];
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+  estimatedCostUsd?: number;
+  latencyMs?: number;
+  reviewOfTurnId?: string;
+  status: 'generating' | 'critiquing' | 'synthesizing' | 'completed' | 'stopped' | 'cancelled' | 'error';
+  error?: string;
+}
+
+export interface UniversalChatSession {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  turns: CouncilTurn[];
+}
+
+export interface BillingStatus {
+  isSubscribed: boolean;
+  tier: 'free' | 'council_pro';
+  planName: string;
+  renewsAt?: string;
+  cancelAtPeriodEnd?: boolean;
+  stripeCustomerId?: string;
+  creditsRemaining?: number;
+}
+
+export interface SecretStorageStatus {
+  persistent: boolean;
+  backend: string;
+  warning?: string;
+}
+
+export interface UniversalAppSettings {
+  developerMode: boolean;
+  theme: 'system' | 'dark' | 'light' | 'midnight' | 'matrix';
+  defaultDepthMode: ConsensusDepthMode;
+  defaultLeadModel: ProviderId;
+  language: 'en' | 'bn' | 'bilingual';
+  routingPolicy?: RoutingPolicy;
+  ollamaBaseUrl?: string;
+  ollamaModel?: string;
+  monthlyCloudCapUsd?: number;
+  monthlyCloudSpendUsd?: number;
+  monthlyCloudUsageMonth?: string;
+  onboardingCompleted?: boolean;
+  projectWorkspace?: string;
+  groqApiKey?: string;
+  openrouterApiKey?: string;
+  groqApiKeyConfigured?: boolean;
+  openrouterApiKeyConfigured?: boolean;
+  groqApiKeyMask?: string;
+  openrouterApiKeyMask?: string;
+  secretStorageStatus?: SecretStorageStatus;
+  googleUser?: {
+    name: string;
+    email: string;
+    avatarUrl?: string;
+  } | null;
+  billingStatus?: BillingStatus;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  provider: RuntimeProvider;
+  models: string[];
+  error?: string;
+  code?: string;
+}
+
+export interface ModelAvailabilityInfo {
+  key: string;
+  name: string;
+  provider: RuntimeProvider;
+  modelId: string;
+  tier: 'free' | 'pro';
+  available: boolean | null;
+  reason?: string;
+}
+
+export interface OmniQueryParams {
+  queryId?: string;
+  sessionId?: string;
+  engine: OmniEngine;
+  prompt: string;
+  routingPolicy?: RoutingPolicy;
+  attachments?: string[];
+  workspacePath?: string;
+  reviewAnswerText?: string;
+  reviewOfTurnId?: string;
+  temperature?: number;
+  maxTokens?: number;
+  depthMode?: ConsensusDepthMode;
+  leadModel?: ProviderId | string;
+  selectedModels?: Array<ProviderId | string>;
+}
+
+export interface QueryStreamEvent {
+  queryId: string;
+  sessionId?: string;
+  runId?: string;
+  phase: 'fanout' | 'critique' | 'synthesis' | 'done' | 'error' | 'delta' | 'citations';
+  memberKey?: string;
+  memberName?: string;
+  text?: string;
+  citations?: WorkspaceCitation[];
+  ok?: boolean;
+}
+
+export interface OmniQueryResult {
+  ok: boolean;
+  response?: string;
+  error?: string;
+  code?: string;
+  cancelled?: boolean;
+  queryId?: string;
+  sessionId?: string;
+  resolvedModelLabel?: string;
+  resolvedProvider?: RuntimeProvider;
+  routingPolicy?: RoutingPolicy;
+  latencyMs?: number;
+  quorum?: string;
+  consensusScore?: number;
+  contributions?: ModelContribution[];
+  citations?: WorkspaceCitation[];
+  contextPreview?: string;
+  reviewerDiff?: string[];
+  uncertainties?: string[];
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+  estimatedCostUsd?: number;
+  degraded?: boolean;
+}
+
 export interface IElectronAPI {
   getAppMetadata: () => Promise<AppMetadata>;
   getSessionState: () => Promise<OrchestratorSessionState>;
@@ -288,4 +548,83 @@ export interface IElectronAPI {
   onProviderStatusChanged: (callback: (state: ProviderState) => void) => () => void;
   toggleShowcaseMode?: (enabled?: boolean) => Promise<boolean>;
   isShowcaseMode?: () => Promise<boolean>;
+  getAntigravityBridgeStatus?: () => Promise<any>;
+  sendAntigravityCommand?: (command: string) => Promise<{ ok: boolean; error?: string }>;
+  fastCastCouncil?: (
+    prompt: string,
+    targets?: ProviderId[]
+  ) => Promise<{
+    ok: boolean;
+    results?: Record<ProviderId, { ok: boolean; response?: string; error?: string; latencyMs: number }>;
+    error?: string;
+  }>;
+  councilRunQuery?: (params: {
+    sessionId: string;
+    prompt: string;
+    depthMode?: ConsensusDepthMode;
+    leadModel?: ProviderId | string;
+    selectedModels?: Array<ProviderId | string>;
+  }) => Promise<{ ok: boolean; turn?: CouncilTurn; error?: string }>;
+  sessionList?: () => Promise<Array<{ id: string; title: string; createdAt: string; updatedAt: string; turnCount: number }>>;
+  sessionGet?: (id: string) => Promise<UniversalChatSession | null>;
+  sessionCreate?: (title?: string) => Promise<UniversalChatSession>;
+  sessionDelete?: (id: string) => Promise<boolean>;
+  sessionRename?: (id: string, newTitle: string) => Promise<boolean>;
+  settingsGet?: () => Promise<UniversalAppSettings>;
+  settingsSet?: (settings: Partial<UniversalAppSettings>) => Promise<UniversalAppSettings>;
+  settingsTestProvider?: (provider: RuntimeProvider, apiKey?: string, baseUrl?: string) => Promise<ProviderTestResult>;
+  modelsGetAvailability?: (keys?: { groqKey?: string; openrouterKey?: string; ollamaBaseUrl?: string }) => Promise<ModelAvailabilityInfo[]>;
+  ollamaCheckStatus?: (baseUrl?: string) => Promise<OllamaStatus>;
+  workspaceGetProject?: () => Promise<WorkspaceProjectSummary | null>;
+  workspaceOpenProject?: () => Promise<WorkspaceProjectSummary | null>;
+  workspaceSetProject?: (dirPath: string | null) => Promise<WorkspaceProjectSummary | null>;
+  workspaceListFiles?: (filter?: string) => Promise<WorkspaceTreeEntry[]>;
+  workspaceSelectAttachments?: () => Promise<string[]>;
+  workspaceSearch?: (query: string, limit?: number) => Promise<WorkspaceSearchResult>;
+  workspaceReadFileSnippet?: (
+    relativePath: string,
+    startLine?: number,
+    endLine?: number
+  ) => Promise<{
+    ok: boolean;
+    content?: string;
+    relativePath?: string;
+    startLine?: number;
+    endLine?: number;
+    totalLines?: number;
+    error?: string;
+  }>;
+  artifactList?: (sessionId: string) => Promise<WorkspaceArtifact[]>;
+  artifactSave?: (input: {
+    id?: string;
+    sessionId: string;
+    turnId?: string;
+    title: string;
+    kind: ArtifactKind;
+    language?: string;
+    content: string;
+    note?: string;
+  }) => Promise<WorkspaceArtifact>;
+  artifactDelete?: (sessionId: string, artifactId: string) => Promise<boolean>;
+  artifactExport?: (sessionId: string, artifactId: string) => Promise<{
+    ok: boolean;
+    filePath?: string;
+    canceled?: boolean;
+    error?: string;
+  }>;
+  councilReviewAnswer?: (params: {
+    queryId?: string;
+    sessionId: string;
+    turnId: string;
+    routingPolicy?: RoutingPolicy;
+    reviewerModel?: string;
+  }) => Promise<OmniQueryResult>;
+  billingGetStatus?: () => Promise<BillingStatus>;
+  billingCreateCheckoutSession?: (plan?: 'monthly' | 'credits') => Promise<{ ok: boolean; url?: string; error?: string }>;
+  billingOpenPortal?: () => Promise<{ ok: boolean; url?: string; error?: string }>;
+  billingVerifyLicense?: (licenseKey: string) => Promise<{ ok: boolean; status?: BillingStatus; error?: string }>;
+  omniRunQuery?: (params: OmniQueryParams) => Promise<OmniQueryResult>;
+  abortQuery?: (queryId: string) => Promise<{ ok: boolean }>;
+  onQueryEvent?: (callback: (event: QueryStreamEvent) => void) => () => void;
+  onCouncilTurnUpdate?: (callback: (turn: CouncilTurn) => void) => () => void;
 }
