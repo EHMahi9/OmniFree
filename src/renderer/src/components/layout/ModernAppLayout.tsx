@@ -365,6 +365,11 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
           routingPolicy={store.routingPolicy}
           onRoutingPolicyChange={store.setRoutingPolicy}
           ollamaStatus={store.ollamaStatus}
+          projectSummary={store.projectSummary}
+          includeProjectSearch={store.includeProjectSearch}
+          onToggleIncludeProjectSearch={store.setIncludeProjectSearch}
+          outboundPreview={store.outboundPreview}
+          onPreviewContext={(q) => store.refreshOutboundPreview(q)}
           attachedPaths={store.attachedPaths}
           onSelectAttachments={() => void store.handleSelectAttachments()}
           onRemoveAttachment={(p) => store.setAttachedPaths((prev) => prev.filter((item) => item !== p))}

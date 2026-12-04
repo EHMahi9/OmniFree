@@ -15,6 +15,8 @@ import type {
   OmniEngine,
   ProviderId,
   RoutingPolicy,
+  WorkspaceCitation,
+  WorkspaceProjectSummary,
 } from '../../../../shared/types';
 
 interface PickerEntry {
@@ -44,6 +46,11 @@ interface ModernComposerProps {
   routingPolicy?: RoutingPolicy;
   onRoutingPolicyChange?: (policy: RoutingPolicy) => void;
   ollamaStatus?: OllamaStatus;
+  projectSummary?: WorkspaceProjectSummary | null;
+  includeProjectSearch?: boolean;
+  onToggleIncludeProjectSearch?: (enabled: boolean) => void;
+  outboundPreview?: { citations: WorkspaceCitation[]; contextPreview?: string; excludedPaths?: string[] } | null;
+  onPreviewContext?: (queryText: string) => Promise<unknown> | void;
   attachedPaths?: string[];
   onSelectAttachments?: () => void;
   onRemoveAttachment?: (filePath: string) => void;
@@ -64,6 +71,11 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
   routingPolicy = 'free_cloud',
   onRoutingPolicyChange,
   ollamaStatus,
+  projectSummary,
+  includeProjectSearch = true,
+  onToggleIncludeProjectSearch,
+  outboundPreview,
+  onPreviewContext,
   attachedPaths = [],
   onSelectAttachments,
   onRemoveAttachment,
@@ -79,6 +91,7 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
   const [internalEngine, setInternalEngine] = useState<OmniEngine>('gpt-oss-120b');
   const [pickerOpen, setPickerOpen] = useState<boolean>(false);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [contextPreviewOpen, setContextPreviewOpen] = useState<boolean>(false);
   const [pickerSearch, setPickerSearch] = useState<string>('');
   const [highlightedIdx, setHighlightedIdx] = useState<number>(0);
 
@@ -140,26 +153,32 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
   const pickerEntries = useMemo<PickerEntry[]>(() => {
     const entries: PickerEntry[] = [];
 
-    // Local Ollama models first
+    // Ollama models first (explicitly marking Remote vs Local)
+    const remoteOllama = Boolean(ollamaStatus?.isRemote);
+    const ollamaAllowed = !remoteOllama || routingPolicy !== 'local_only';
     if (ollamaStatus?.models && ollamaStatus.models.length > 0) {
       for (const m of ollamaStatus.models) {
         entries.push({
           id: `ollama:${m.id}`,
           label: `${m.name}`,
-          subtitle: `Local Ollama${m.parameterSize ? ` · ${m.parameterSize}` : ''}${m.quantization ? ` · ${m.quantization}` : ''}`,
-          badge: 'LOCAL',
+          subtitle: `${remoteOllama ? 'Remote Ollama' : 'Local Ollama'}${m.parameterSize ? ` · ${m.parameterSize}` : ''}${m.quantization ? ` · ${m.quantization}` : ''}`,
+          badge: remoteOllama ? 'REMOTE' : 'LOCAL',
           locked: false,
-          allowedByPolicy: true,
+          allowedByPolicy: ollamaAllowed,
         });
       }
     } else {
       entries.push({
         id: 'ollama',
-        label: 'Ollama Local (Auto)',
-        subtitle: ollamaStatus?.ok ? 'Connected (pull a model via `ollama pull ...`)' : 'Offline endpoint at 127.0.0.1:11434',
-        badge: 'LOCAL',
+        label: remoteOllama ? 'Ollama Remote (Auto)' : 'Ollama Local (Auto)',
+        subtitle: remoteOllama
+          ? `Remote host ${ollamaStatus?.baseUrl}`
+          : ollamaStatus?.ok
+            ? 'Connected (pull a model via `ollama pull ...`)'
+            : 'Offline endpoint at 127.0.0.1:11434',
+        badge: remoteOllama ? 'REMOTE' : 'LOCAL',
         locked: false,
-        allowedByPolicy: true,
+        allowedByPolicy: ollamaAllowed,
       });
     }
 
@@ -303,6 +322,93 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
           position: 'relative',
         }}
       >
+        {/* Workspace Context Guard Bar */}
+        {(projectSummary || attachedPaths.length > 0) && (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              paddingBottom: '6px',
+              borderBottom: '1px solid var(--omni-border-subtle)',
+              fontSize: '12px',
+              color: 'var(--omni-text-muted)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              {projectSummary && onToggleIncludeProjectSearch && (
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={includeProjectSearch}
+                    onChange={(e) => onToggleIncludeProjectSearch(e.target.checked)}
+                  />
+                  <span>Include project search ({projectSummary.name})</span>
+                </label>
+              )}
+              {routingPolicy !== 'local_only' && (includeProjectSearch || attachedPaths.length > 0) && (
+                <span style={{ color: 'var(--omni-warning)' }}>
+                  Excerpts will be sent to cloud route
+                </span>
+              )}
+            </div>
+
+            {onPreviewContext && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !contextPreviewOpen;
+                  setContextPreviewOpen(next);
+                  if (next) void onPreviewContext(prompt);
+                }}
+                style={{
+                  background: 'transparent',
+                  border: '1px solid var(--omni-border)',
+                  color: 'var(--omni-accent)',
+                  borderRadius: '6px',
+                  padding: '2px 8px',
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                }}
+              >
+                {contextPreviewOpen ? 'Hide Context Preview' : 'Preview Outbound Context'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {contextPreviewOpen && outboundPreview && (
+          <div
+            style={{
+              background: 'var(--omni-bg)',
+              border: '1px solid var(--omni-border)',
+              borderRadius: '8px',
+              padding: '8px 10px',
+              fontSize: '12px',
+              maxHeight: '150px',
+              overflowY: 'auto',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '4px',
+            }}
+          >
+            <div style={{ fontWeight: 600, color: 'var(--omni-text)' }}>
+              Files included before Send ({outboundPreview.citations.length}):
+            </div>
+            {outboundPreview.citations.length === 0 ? (
+              <span style={{ color: 'var(--omni-text-muted)' }}>No workspace files matched or attached for this prompt.</span>
+            ) : (
+              outboundPreview.citations.map((cit) => (
+                <div key={cit.id} style={{ fontFamily: 'var(--omni-font-mono)', color: 'var(--omni-accent)' }}>
+                  [{cit.sourceType}] {cit.relativePath}:{cit.startLine}-{cit.endLine}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
         {/* Attached files strip */}
         {attachedPaths.length > 0 && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', paddingBottom: '4px', borderBottom: '1px solid var(--omni-border-subtle)' }}>

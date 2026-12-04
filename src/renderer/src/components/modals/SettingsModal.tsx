@@ -253,9 +253,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {/* Local Ollama Section */}
               <div style={{ padding: '14px', borderRadius: '8px', border: '1px solid var(--omni-border)', background: 'var(--omni-bg)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: '14px' }}>Local Inference (Ollama)</strong>
-                  <span style={{ fontSize: '12px', color: ollamaStatus?.ok ? 'var(--omni-success)' : 'var(--omni-text-muted)' }}>
-                    {ollamaStatus?.ok ? `Running · ${ollamaStatus.models.length} model(s)` : 'Offline / Not detected'}
+                  <strong style={{ fontSize: '14px' }}>
+                    {ollamaStatus?.isRemote ? 'Remote Ollama Endpoint' : 'Local Inference (Ollama)'}
+                  </strong>
+                  <span style={{ fontSize: '12px', color: ollamaStatus?.ok ? (ollamaStatus.isRemote ? 'var(--omni-warning)' : 'var(--omni-success)') : 'var(--omni-text-muted)' }}>
+                    {ollamaStatus?.ok
+                      ? ollamaStatus.isRemote
+                        ? `Remote (${ollamaStatus.models.length} model(s) - blocked in Local only)`
+                        : `Running locally · ${ollamaStatus.models.length} model(s)`
+                      : 'Offline / Not detected'}
                   </span>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -439,7 +445,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', color: 'var(--omni-text-muted)' }}>
-                    <span>Monthly Cap ($):</span>
+                    <span>Est. Monthly Cap ($):</span>
                     <input
                       type="number"
                       min="0"
@@ -451,7 +457,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button type="button" onClick={() => void handleSaveCap()} style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--omni-border)', background: 'var(--omni-surface)', color: 'var(--omni-text)', fontSize: '12px', cursor: 'pointer' }}>
                       Set
                     </button>
-                    <span>Spent: ${(settings.monthlyCloudSpendUsd ?? 0).toFixed(2)}</span>
+                    <span>Est. spent: ${(settings.monthlyCloudSpendUsd ?? 0).toFixed(3)}</span>
                   </div>
                 </div>
               </div>

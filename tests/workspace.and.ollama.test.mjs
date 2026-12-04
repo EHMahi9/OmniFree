@@ -8,6 +8,7 @@ import {
   extractArtifactsFromMarkdown,
 } from '../dist-electron/shared/artifacts.js';
 import {
+  isLoopbackOllamaUrl,
   isOllamaEngine,
   isPolicyAllowed,
 } from '../dist-electron/shared/models.js';
@@ -16,6 +17,7 @@ import {
   normalizeOllamaBaseUrl,
 } from '../dist-electron/main/providers/ollama-provider.js';
 import { FastApiManager } from '../dist-electron/main/providers/api-manager.js';
+import { CloudSpendGuard } from '../dist-electron/main/billing/cloud-spend-guard.js';
 import { CouncilEngine } from '../dist-electron/main/consensus/council-engine.js';
 import { ProjectIndexService } from '../dist-electron/main/workspace/project-index.js';
 import { ArtifactStore } from '../dist-electron/main/sessions/artifact-store.js';
@@ -38,7 +40,7 @@ function jsonResponse(payload, status = 200) {
 }
 
 test('OllamaProvider: normalizes baseUrl and discovers local models via /api/tags', async () => {
-  assert.equal(normalizeOllamaBaseUrl('127.0.0.1:11434/'), 'http://127.0.0.1:11434');
+  assert.equal(normalizeOllamaBaseUrl('127.0.0.1:11434/').url, 'http://127.0.0.1:11434');
   assert.throws(() => normalizeOllamaBaseUrl('ftp://localhost:11434'));
 
   globalThis.fetch = async (url) => {
@@ -333,4 +335,129 @@ test('Theme tokens & UI guards: slate WCAG AA palette, Bangla fonts, IME Enter g
   const layout = fs.readFileSync(path.join(root, 'src/renderer/src/components/layout/ModernAppLayout.tsx'), 'utf-8');
   assert.doesNotMatch(layout, /Llama 3\.3 70B/);
   assert.match(layout, /setDraftPrompt/);
+});
+
+test('Local-only privacy: blocks remote Ollama URLs and rejects HTTP redirects', async () => {
+  assert.equal(isLoopbackOllamaUrl('http://127.0.0.1:11434'), true);
+  assert.equal(isLoopbackOllamaUrl('http://localhost:11434'), true);
+  assert.equal(isLoopbackOllamaUrl('http://[::1]:11434'), true);
+  assert.equal(isLoopbackOllamaUrl('https://remote.ollama.example:11434'), false);
+  assert.throws(() => normalizeOllamaBaseUrl('https://remote.ollama.example:11434', true));
+
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } });
+  };
+
+  const api = new FastApiManager('', '');
+
+  const remoteBlocked = await api.queryModel({
+    modelKey: 'ollama:qwen2.5:7b',
+    prompt: 'Keep private',
+    routingPolicy: 'local_only',
+    ollamaBaseUrl: 'https://remote.ollama.example:11434',
+  });
+  assert.equal(remoteBlocked.ok, false);
+  assert.equal(remoteBlocked.code, 'BAD_REQUEST');
+  assert.equal(calls, 0);
+
+  const redirectBlocked = await api.queryModel({
+    modelKey: 'ollama:qwen2.5:7b',
+    prompt: 'Keep private',
+    routingPolicy: 'local_only',
+    ollamaBaseUrl: 'http://127.0.0.1:11434',
+  });
+  assert.equal(redirectBlocked.ok, false);
+  assert.equal(redirectBlocked.code, 'BAD_REQUEST');
+  assert.match(redirectBlocked.error, /redirect/i);
+});
+
+test('ProjectIndexService privacy: blocks .gitignore files, .env.local secrets, and un-authorized external attachments', () => {
+  const root = tempDir('omnifree-privacy-ws-');
+  const unauthExternal = path.join(os.tmpdir(), `omnifree-unauth-${Date.now()}.txt`);
+  const authExternal = path.join(os.tmpdir(), `omnifree-auth-${Date.now()}.txt`);
+  fs.writeFileSync(unauthExternal, 'UNAUTHORIZED_EXTERNAL_DATA', 'utf-8');
+  fs.writeFileSync(authExternal, 'AUTHORIZED_USER_ATTACHMENT', 'utf-8');
+
+  try {
+    fs.writeFileSync(path.join(root, '.gitignore'), 'private.json\nsecret-dir/\n', 'utf-8');
+    fs.writeFileSync(path.join(root, 'private.json'), '{"secret":"SHOULD_BE_IGNORED"}', 'utf-8');
+    fs.writeFileSync(path.join(root, '.env.local'), 'API_KEY=SHOULD_NEVER_LEAK', 'utf-8');
+    fs.writeFileSync(path.join(root, 'public.md'), '# Public Spec\nSafe specification details.', 'utf-8');
+    fs.mkdirSync(path.join(root, 'secret-dir'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'secret-dir', 'notes.md'), 'HIDDEN_DIR_NOTE', 'utf-8');
+
+    const indexer = new ProjectIndexService();
+    indexer.openProject(root);
+
+    assert.equal(indexer.search('SHOULD_BE_IGNORED', 5).citations.length, 0);
+    assert.equal(indexer.search('SHOULD_NEVER_LEAK', 5).citations.length, 0);
+    assert.equal(indexer.search('HIDDEN_DIR_NOTE', 5).citations.length, 0);
+    assert.equal(indexer.readLines('.env.local', 1, 10).ok, false);
+    assert.equal(indexer.readLines('private.json', 1, 10).ok, false);
+
+    // Un-authorized external file and .env.local rejected from context bundle
+    const blockedBundle = indexer.buildContextBundle({
+      query: 'Public Spec',
+      attachments: [unauthExternal, '.env.local'],
+    });
+    assert.ok(blockedBundle.excludedPaths.includes(unauthExternal));
+    assert.ok(blockedBundle.excludedPaths.includes('.env.local'));
+    assert.ok(!blockedBundle.contextPreview.includes('UNAUTHORIZED_EXTERNAL_DATA'));
+
+    // Explicit main-process picker authorization allows reading the external file
+    indexer.authorizeAttachments([authExternal]);
+    const allowedBundle = indexer.buildContextBundle({
+      query: 'Public Spec',
+      attachments: [authExternal],
+    });
+    assert.ok(allowedBundle.contextPreview.includes('AUTHORIZED_USER_ATTACHMENT'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    if (fs.existsSync(unauthExternal)) fs.unlinkSync(unauthExternal);
+    if (fs.existsSync(authExternal)) fs.unlinkSync(authExternal);
+  }
+});
+
+test('CloudSpendGuard enforces hard cap across concurrent calls and Council answer reviews', async () => {
+  let networkCount = 0;
+  globalThis.fetch = async () => {
+    networkCount += 1;
+    await new Promise((r) => setTimeout(r, 25));
+    return jsonResponse({
+      model: 'qwen/qwen3-coder',
+      choices: [{ message: { content: 'Metered response' } }],
+      usage: { prompt_tokens: 1000, completion_tokens: 1000, total_tokens: 2000 },
+    });
+  };
+
+  // Cap $0.015: each 4000-token ceiling reserves ~$0.0082, allowing 1 concurrent request and blocking the 2nd
+  const guard = new CloudSpendGuard({ monthlyCapUsd: 0.015 });
+  const api = new FastApiManager('groq-key', 'openrouter-key', undefined, guard);
+
+  const [first, second] = await Promise.all([
+    api.queryModel({ modelKey: 'qwen3-coder', prompt: 'One', routingPolicy: 'paid_cloud', maxTokens: 4000 }),
+    api.queryModel({ modelKey: 'qwen3-coder', prompt: 'Two', routingPolicy: 'paid_cloud', maxTokens: 4000 }),
+  ]);
+
+  const results = [first, second];
+  const succeeded = results.filter((r) => r.ok);
+  const capped = results.filter((r) => !r.ok && /spend cap/i.test(r.error || ''));
+  assert.equal(succeeded.length, 1);
+  assert.equal(capped.length, 1);
+  assert.equal(networkCount, 1);
+
+  // CouncilEngine reviewAnswer also respects hard cap on paid models
+  const councilCapGuard = new CloudSpendGuard({ monthlyCapUsd: 0.001, estimatedSpendUsd: 0.001 });
+  const apiExhausted = new FastApiManager('groq-key', 'openrouter-key', undefined, councilCapGuard);
+  const engine = new CouncilEngine(apiExhausted);
+  const reviewRes = await engine.reviewAnswer({
+    userPrompt: 'Audit code',
+    candidateAnswer: 'Initial draft',
+    routingPolicy: 'paid_cloud',
+    reviewerModel: 'qwen3-coder',
+  });
+  assert.equal(reviewRes.status, 'error');
+  assert.match(reviewRes.error, /spend cap/i);
 });

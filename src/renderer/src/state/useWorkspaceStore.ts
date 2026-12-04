@@ -3,6 +3,7 @@ import {
   DEFAULT_COUNCIL_MEMBERS,
   MODEL_CATALOG,
   isFree,
+  isLoopbackOllamaUrl,
   isOllamaEngine,
   resolveModelKey,
 } from '../../../shared/models';
@@ -94,6 +95,12 @@ export function useWorkspaceStore(options: {
   const [projectSummary, setProjectSummary] = useState<WorkspaceProjectSummary | null>(null);
   const [projectFiles, setProjectFiles] = useState<WorkspaceTreeEntry[]>([]);
   const [attachedPaths, setAttachedPaths] = useState<string[]>([]);
+  const [includeProjectSearch, setIncludeProjectSearch] = useState<boolean>(true);
+  const [outboundPreview, setOutboundPreview] = useState<{
+    citations: WorkspaceCitation[];
+    contextPreview?: string;
+    excludedPaths?: string[];
+  } | null>(null);
 
   const [selectedEngine, setSelectedEngine] = useState<OmniEngine>('gpt-oss-120b');
   const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy>('free_cloud');
@@ -453,6 +460,7 @@ export function useWorkspaceStore(options: {
         prompt,
         routingPolicy: explicitPolicy,
         attachments: explicitAttachments,
+        includeProjectSearch,
         depthMode,
         leadModel,
         selectedModels,
@@ -716,13 +724,29 @@ export function useWorkspaceStore(options: {
     setInspectorOpen(true);
   };
 
+  const refreshOutboundPreview = async (queryText: string) => {
+    if (typeof window === 'undefined' || !window.electronAPI?.workspacePreviewContext) return null;
+    const preview = await window.electronAPI.workspacePreviewContext({
+      query: queryText,
+      attachments: attachedPaths,
+      includeProjectSearch,
+    });
+    setOutboundPreview(preview);
+    return preview;
+  };
+
+  const ollamaIsLoopback = isLoopbackOllamaUrl(settings.ollamaBaseUrl);
+
   const destinationLabel = (() => {
     if (isOllamaEngine(selectedEngine)) {
       const tag = selectedEngine.startsWith('ollama:') ? selectedEngine.slice('ollama:'.length) : (settings.ollamaModel || ollamaStatus.models[0]?.id || 'local');
-      return `Local · Ollama ${tag}`;
+      return ollamaIsLoopback ? `Local · Ollama ${tag}` : `Remote Ollama · ${tag}`;
     }
     if (selectedEngine === 'council_pro') {
-      return routingPolicy === 'local_only' ? 'Local Review · Ollama' : `Council · ${DEFAULT_COUNCIL_MEMBERS.map((k) => MODEL_CATALOG[k].shortName).join(' + ')}`;
+      if (routingPolicy === 'local_only') {
+        return ollamaIsLoopback ? 'Local Review · Ollama' : 'Blocked Remote Ollama (Local only)';
+      }
+      return `Council · ${DEFAULT_COUNCIL_MEMBERS.map((k) => MODEL_CATALOG[k].shortName).join(' + ')}`;
     }
     const key = resolveModelKey(selectedEngine);
     if (!key) return String(selectedEngine);
@@ -736,10 +760,15 @@ export function useWorkspaceStore(options: {
     settings,
     billingStatus,
     ollamaStatus,
+    ollamaIsLoopback,
     projectSummary,
     projectFiles,
     attachedPaths,
     setAttachedPaths,
+    includeProjectSearch,
+    setIncludeProjectSearch,
+    outboundPreview,
+    refreshOutboundPreview,
     selectedEngine,
     setSelectedEngine,
     routingPolicy,
