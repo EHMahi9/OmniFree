@@ -28,10 +28,32 @@ function readJsonFile(filename) {
   return null;
 }
 
+function writeJsonAtomic(filepath, data) {
+  const dir = path.dirname(filepath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = `${filepath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, filepath);
+}
+
 function writeJsonFile(filename, data) {
   ensureBridge();
-  const filepath = path.join(BRIDGE_DIR, filename);
-  fs.writeFileSync(filepath, JSON.stringify(data, null, 2), 'utf-8');
+  writeJsonAtomic(path.join(BRIDGE_DIR, filename), data);
+}
+
+function isLegacyDomBridgeEnabled() {
+  if (process.env.OMNIFREE_ENABLE_LEGACY_DOM === '1') return true;
+  if (process.env.OMNIFREE_ENABLE_LEGACY_DOM === '0') return false;
+  const status = readJsonFile('status.json');
+  return Boolean(status && status.legacyDomEnabled === true);
+}
+
+function getAdvertisedTools() {
+  return isLegacyDomBridgeEnabled()
+    ? TOOLS
+    : TOOLS.filter((tool) => tool.name !== 'orchestrator_ask_provider');
 }
 
 const TOOLS = [
@@ -76,9 +98,32 @@ const TOOLS = [
       properties: {},
     },
   },
+  {
+    name: 'orchestrator_ask_provider',
+    description: 'Send a prompt directly to ChatGPT, Gemini, DeepSeek, or Claude via their live desktop browser session and return their real-time answer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        providerId: {
+          type: 'string',
+          enum: ['chatgpt', 'gemini', 'deepseek', 'claude'],
+          description: 'Which AI model to prompt',
+        },
+        prompt: {
+          type: 'string',
+          description: 'The exact question or prompt text',
+        },
+        timeoutSeconds: {
+          type: 'number',
+          description: 'Maximum time to wait for response (default 120s)',
+        },
+      },
+      required: ['providerId', 'prompt'],
+    },
+  },
 ];
 
-function handleToolCall(name, args) {
+async function handleToolCall(name, args) {
   ensureBridge();
 
   if (name === 'orchestrator_get_status') {
@@ -184,10 +229,64 @@ function handleToolCall(name, args) {
     };
   }
 
+  if (name === 'orchestrator_ask_provider') {
+    if (!isLegacyDomBridgeEnabled()) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: false,
+            disabled: true,
+            error: 'Legacy DOM bridge is disabled. Start OmniFree with OMNIFREE_ENABLE_LEGACY_DOM=1 to enable orchestrator_ask_provider.',
+          }, null, 2),
+        }],
+      };
+    }
+
+    const reqId = `req-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const timeoutMs = (args.timeoutSeconds || 120) * 1000;
+    const requestsDir = path.join(BRIDGE_DIR, 'requests');
+    const responsesDir = path.join(BRIDGE_DIR, 'responses');
+    const reqPath = path.join(requestsDir, `${reqId}.json`);
+    const perReqRespPath = path.join(responsesDir, `${reqId}.json`);
+    const legacyRespPath = path.join(BRIDGE_DIR, 'prompt_response.json');
+
+    const reqData = {
+      id: reqId,
+      providerId: args.providerId || 'chatgpt',
+      prompt: args.prompt,
+      timestamp: new Date().toISOString(),
+    };
+    writeJsonAtomic(reqPath, reqData);
+
+    const startTime = Date.now();
+    while (Date.now() - startTime < timeoutMs) {
+      for (const candidate of [perReqRespPath, legacyRespPath]) {
+        if (fs.existsSync(candidate)) {
+          try {
+            const resp = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
+            if (resp && resp.id === reqId) {
+              try { if (fs.existsSync(perReqRespPath)) fs.unlinkSync(perReqRespPath); } catch {}
+              return {
+                content: [{ type: 'text', text: JSON.stringify(resp, null, 2) }],
+              };
+            }
+          } catch {}
+        }
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    try { if (fs.existsSync(reqPath)) fs.unlinkSync(reqPath); } catch {}
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `Timed out waiting for ${args.providerId} response after ${args.timeoutSeconds || 120} seconds.` }, null, 2) }],
+    };
+  }
+
   throw new Error(`Unknown tool: ${name}`);
 }
 
-function processRpcMessage(msg) {
+async function processRpcMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
 
   const { id, method, params } = msg;
@@ -218,14 +317,14 @@ function processRpcMessage(msg) {
       jsonrpc: '2.0',
       id,
       result: {
-        tools: TOOLS,
+        tools: getAdvertisedTools(),
       },
     };
   }
 
   if (method === 'tools/call') {
     try {
-      const toolResult = handleToolCall(params?.name, params?.arguments || {});
+      const toolResult = await handleToolCall(params?.name, params?.arguments || {});
       return {
         jsonrpc: '2.0',
         id,
@@ -263,11 +362,11 @@ const rl = readline.createInterface({
   terminal: false,
 });
 
-rl.on('line', (line) => {
+rl.on('line', async (line) => {
   if (!line || !line.trim()) return;
   try {
     const req = JSON.parse(line.trim());
-    const res = processRpcMessage(req);
+    const res = await processRpcMessage(req);
     if (res) {
       process.stdout.write(JSON.stringify(res) + '\n');
     }
