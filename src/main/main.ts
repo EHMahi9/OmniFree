@@ -12,6 +12,7 @@ import { AntigravityBridge } from './bridge/antigravity-bridge';
 import { SessionManager } from './sessions/session-manager';
 import { ArtifactStore } from './sessions/artifact-store';
 import { StripeBillingService } from './billing/stripe-service';
+import { CloudSpendGuard, currentUsageMonthKey } from './billing/cloud-spend-guard';
 import { FastApiManager } from './providers/api-manager';
 import { ProjectIndexService } from './workspace/project-index';
 import { CouncilEngine, buildBoundedHistoryMessages } from './consensus/council-engine';
@@ -125,13 +126,19 @@ const artifactStore = new ArtifactStore(userDataRoot);
 const projectIndex = new ProjectIndexService();
 const stripeBilling = new StripeBillingService(userDataRoot);
 const secretStore = new SecretStore({ storageDir: userDataRoot, deferInit: true });
-const fastApiManager = new FastApiManager();
+const cloudSpendGuard = new CloudSpendGuard({
+  onPersist: (snap) => {
+    appSettings.monthlyCloudSpendUsd = snap.estimatedSpendUsd;
+    appSettings.monthlyCloudUsageMonth = snap.usageMonth;
+    persistNonSecretSettings();
+  },
+});
+const fastApiManager = new FastApiManager(undefined, undefined, undefined, cloudSpendGuard);
 const councilEngine = new CouncilEngine(fastApiManager);
 const activeQueries = new Map<string, AbortController>();
 
 function currentUsageMonth(): string {
-  const now = new Date();
-  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+  return currentUsageMonthKey();
 }
 
 let appSettings: UniversalAppSettings = {
@@ -190,6 +197,11 @@ function loadNonSecretSettings(): void {
     appSettings.monthlyCloudUsageMonth = month;
     appSettings.monthlyCloudSpendUsd = 0;
   }
+  cloudSpendGuard.configure({
+    monthlyCapUsd: appSettings.monthlyCloudCapUsd ?? 5,
+    estimatedSpendUsd: appSettings.monthlyCloudSpendUsd ?? 0,
+    usageMonth: appSettings.monthlyCloudUsageMonth,
+  });
   if (appSettings.projectWorkspace && fs.existsSync(appSettings.projectWorkspace)) {
     try {
       projectIndex.openProject(appSettings.projectWorkspace);
@@ -964,6 +976,9 @@ function tryReserveProCredit(requestId: string, requiresPro: boolean): { allowed
 handleRendererRequest('council:query', async (_event, params: {
   sessionId: string;
   prompt: string;
+  routingPolicy?: RoutingPolicy;
+  attachments?: string[];
+  includeProjectSearch?: boolean;
   depthMode?: ConsensusDepthMode;
   leadModel?: ProviderId | string;
   selectedModels?: Array<ProviderId | string>;
@@ -972,34 +987,47 @@ handleRendererRequest('council:query', async (_event, params: {
   if (typeof params?.prompt !== 'string' || !params.prompt.trim()) {
     return { ok: false, error: 'Empty prompt.' };
   }
+  const routingPolicy: RoutingPolicy = params.routingPolicy || appSettings.routingPolicy || 'free_cloud';
   const memberKeys = resolveCouncilModels(params.selectedModels);
   const keys = getEffectiveKeys();
   const history = params.sessionId ? buildBoundedHistoryMessages(sessionManager.getSession(params.sessionId)) : [];
-  const creditReservation = tryReserveProCredit(requestId, true);
+  const creditReservation = tryReserveProCredit(requestId, routingPolicy !== 'local_only');
 
   if (!creditReservation.allowed) {
     broadcastLog(`\n[OmniFree Gate] Council Pro required: subscription, available credits, or owner access missing.\n`);
     return {
       ok: false,
       error: 'COUNCIL_PRO_REQUIRED',
-      message: 'OmniFree Council requires Council Pro (Demo Billing subscription, credits, or demo license key).',
+      message: 'OmniFree Council requires Council Pro (Demo Billing subscription, credits, or demo license key). Local only mode runs offline.',
     };
   }
+
+  const contextBundle = projectIndex.buildContextBundle({
+    query: params.prompt.trim(),
+    attachments: params.attachments,
+    includeProjectSearch: params.includeProjectSearch,
+  });
+  const effectivePrompt = contextBundle.promptPrefix
+    ? `${contextBundle.promptPrefix}\n\nUser request:\n${params.prompt.trim()}`
+    : params.prompt.trim();
 
   const legacyRequestedLead = resolveModelKey(params.leadModel || appSettings.defaultLeadModel);
   const legacyLeadForCouncil = legacyRequestedLead && !hasApiKeyForProvider(getModel(legacyRequestedLead).provider)
     ? memberKeys[0]
     : (params.leadModel || appSettings.defaultLeadModel);
 
-  broadcastLog(`\n[Council-MoA] Starting query: "${params.prompt.slice(0, 40)}..." (Depth: ${params.depthMode || 'fast'})\n`);
+  broadcastLog(`\n[Council-MoA] Policy: ${routingPolicy} | Query: "${params.prompt.slice(0, 40)}..." (Depth: ${params.depthMode || 'fast'})\n`);
   try {
     const turn = await councilEngine.run({
-      prompt: params.prompt,
+      prompt: effectivePrompt,
       history,
       depthMode: params.depthMode || appSettings.defaultDepthMode,
       leadModelKey: legacyLeadForCouncil,
       memberKeys,
       sessionId: params.sessionId,
+      routingPolicy,
+      ollamaBaseUrl: appSettings.ollamaBaseUrl,
+      ollamaModel: appSettings.ollamaModel,
       keys,
     });
 
@@ -1016,7 +1044,15 @@ handleRendererRequest('council:query', async (_event, params: {
     }
 
     if (params.sessionId) {
-      sessionManager.appendTurn(params.sessionId, { ...turn, engine: 'council_pro' });
+      sessionManager.appendTurn(params.sessionId, {
+        ...turn,
+        userPrompt: params.prompt.trim(),
+        engine: 'council_pro',
+        routingPolicy,
+        citations: contextBundle.citations,
+        attachments: params.attachments,
+        contextPreview: contextBundle.contextPreview || undefined,
+      });
     }
 
     return { ok: true, turn };
@@ -1034,6 +1070,7 @@ handleRendererRequest('omni:query', async (_event, params: {
   prompt: string;
   routingPolicy?: RoutingPolicy;
   attachments?: string[];
+  includeProjectSearch?: boolean;
   temperature?: number;
   maxTokens?: number;
   depthMode?: ConsensusDepthMode;
@@ -1066,21 +1103,6 @@ handleRendererRequest('omni:query', async (_event, params: {
         error: `${getModel(resolvedModel).name} is blocked by the "${label}" routing policy.`,
       };
     }
-  }
-
-  if (
-    routingPolicy === 'paid_cloud' &&
-    isPaidEngine(params.engine) &&
-    (appSettings.monthlyCloudCapUsd ?? 0) > 0 &&
-    (appSettings.monthlyCloudSpendUsd ?? 0) >= (appSettings.monthlyCloudCapUsd ?? 0)
-  ) {
-    return {
-      ok: false,
-      queryId,
-      sessionId: params.sessionId,
-      code: 'MONTHLY_CLOUD_CAP_REACHED',
-      error: `Monthly cloud spend cap ($${(appSettings.monthlyCloudCapUsd ?? 0).toFixed(2)}) reached. Switch to Local only or Free cloud allowed.`,
-    };
   }
 
   const councilMembers = isCouncil ? resolveCouncilModels(params.selectedModels) : [];
@@ -1117,7 +1139,11 @@ handleRendererRequest('omni:query', async (_event, params: {
   const contextBundle = projectIndex.buildContextBundle({
     query: prompt,
     attachments: params.attachments,
+    includeProjectSearch: params.includeProjectSearch,
   });
+  if (contextBundle.excludedPaths.length > 0) {
+    broadcastLog(`[Workspace Privacy] Excluded ${contextBundle.excludedPaths.length} unauthorized or sensitive path(s): ${contextBundle.excludedPaths.join(', ')}\n`);
+  }
   if (contextBundle.citations.length > 0) {
     emit({ phase: 'citations', citations: contextBundle.citations, ok: true });
   }
@@ -1237,11 +1263,7 @@ handleRendererRequest('omni:query', async (_event, params: {
       degraded = Boolean(result.usedFallback);
       quorum = '1/1';
       consensusScore = degraded ? 80 : 100;
-      if (resolvedProvider === 'openrouter' && isPaidEngine(result.modelKey) && usage?.totalTokens) {
-        estimatedCostUsd = Number(((usage.totalTokens / 1_000_000) * 1.5).toFixed(5));
-        appSettings.monthlyCloudSpendUsd = Number(((appSettings.monthlyCloudSpendUsd || 0) + estimatedCostUsd).toFixed(5));
-        persistNonSecretSettings();
-      }
+      estimatedCostUsd = result.estimatedCostUsd || 0;
       contributions = [{
         providerId: 'chatgpt',
         name: result.name,
@@ -1385,6 +1407,11 @@ handleRendererRequest('settings:set', async (_event, updates: Partial<UniversalA
   appSettings = { ...appSettings, ...nonSecretUpdates };
   const keys = getEffectiveKeys();
   fastApiManager.updateKeys(keys.groqKey, keys.openrouterKey, appSettings.ollamaBaseUrl);
+  cloudSpendGuard.configure({
+    monthlyCapUsd: appSettings.monthlyCloudCapUsd ?? 5,
+    estimatedSpendUsd: appSettings.monthlyCloudSpendUsd ?? 0,
+    usageMonth: appSettings.monthlyCloudUsageMonth,
+  });
   persistNonSecretSettings();
   return getSafeRendererSettings();
 });
@@ -1455,11 +1482,20 @@ handleRendererRequest('workspace:select-attachments', async () => {
     defaultPath,
     properties: ['openFile', 'multiSelections'],
   });
-  return result.canceled ? [] : result.filePaths;
+  if (result.canceled) return [];
+  return projectIndex.authorizeAttachments(result.filePaths);
 });
 
 handleRendererRequest('workspace:search', async (_event, params: { query: string; limit?: number }) => {
   return projectIndex.search(params?.query || '', params?.limit ?? 6);
+});
+
+handleRendererRequest('workspace:preview-context', async (_event, params: { query: string; attachments?: string[]; includeProjectSearch?: boolean }) => {
+  return projectIndex.previewContext({
+    query: params?.query || '',
+    attachments: params?.attachments,
+    includeProjectSearch: params?.includeProjectSearch,
+  });
 });
 
 handleRendererRequest('workspace:read-snippet', async (_event, params: { relativePath: string; startLine?: number; endLine?: number }) => {

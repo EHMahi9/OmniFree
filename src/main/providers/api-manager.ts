@@ -16,7 +16,8 @@ import {
 import type { OllamaStatus } from '../../shared/types';
 import { GroqProvider } from './groq-provider';
 import { OpenRouterProvider } from './openrouter-provider';
-import { OllamaProvider } from './ollama-provider';
+import { OllamaProvider, normalizeOllamaBaseUrl } from './ollama-provider';
+import { CloudSpendGuard } from '../billing/cloud-spend-guard';
 import type { ApiErrorCode, ChatMessage } from './http-client';
 
 export interface ModelQueryOptions {
@@ -46,6 +47,7 @@ export interface ModelQueryResult {
   name: string;
   latencyMs: number;
   usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+  estimatedCostUsd?: number;
   error?: string;
   code?: ApiErrorCode;
   usedFallback?: boolean;
@@ -74,11 +76,21 @@ export class FastApiManager {
   private groq: GroqProvider;
   private openrouter: OpenRouterProvider;
   private ollama: OllamaProvider;
+  private spendGuard: CloudSpendGuard;
 
-  constructor(groqKey?: string, openrouterKey?: string, ollamaBaseUrl?: string) {
+  constructor(groqKey?: string, openrouterKey?: string, ollamaBaseUrl?: string, spendGuard?: CloudSpendGuard) {
     this.groq = new GroqProvider(groqKey);
     this.openrouter = new OpenRouterProvider(openrouterKey);
     this.ollama = new OllamaProvider(ollamaBaseUrl);
+    this.spendGuard = spendGuard || new CloudSpendGuard({ monthlyCapUsd: 0 });
+  }
+
+  public getSpendGuard(): CloudSpendGuard {
+    return this.spendGuard;
+  }
+
+  public configureSpendGuard(options: { monthlyCapUsd?: number; estimatedSpendUsd?: number; usageMonth?: string }): void {
+    this.spendGuard.configure(options);
   }
 
   public updateKeys(groqKey?: string, openrouterKey?: string, ollamaBaseUrl?: string): void {
@@ -185,6 +197,24 @@ export class FastApiManager {
     const messages = this.buildMessages(options);
 
     if (isOllamaEngine(requested)) {
+      const requireLoopback = options.routingPolicy === 'local_only';
+      let validatedOllamaUrl = this.ollama.getBaseUrl();
+      try {
+        validatedOllamaUrl = normalizeOllamaBaseUrl(options.ollamaBaseUrl || this.ollama.getBaseUrl(), requireLoopback).url;
+      } catch (err: any) {
+        return {
+          ok: false,
+          content: '',
+          modelKey: requested,
+          modelId: extractOllamaModelTag(requested) || options.ollamaModel || 'ollama',
+          provider: 'ollama',
+          name: 'Ollama Local',
+          latencyMs: 0,
+          error: err?.message || 'Blocked non-loopback Ollama endpoint under Local only policy.',
+          code: 'BAD_REQUEST',
+        };
+      }
+
       if (messages.length === 0) {
         return {
           ok: false,
@@ -201,7 +231,7 @@ export class FastApiManager {
 
       let modelTag = extractOllamaModelTag(requested) || options.ollamaModel?.trim();
       if (!modelTag) {
-        const status = await this.ollama.checkStatus(options.ollamaBaseUrl);
+        const status = await this.ollama.checkStatus(validatedOllamaUrl, requireLoopback);
         if (!status.ok) {
           return {
             ok: false,
@@ -212,7 +242,7 @@ export class FastApiManager {
             name: 'Ollama Local',
             latencyMs: 0,
             error: status.error || `Ollama is not running at ${status.baseUrl}. Start Ollama or switch to a cloud route.`,
-            code: 'NETWORK',
+            code: status.error?.includes('Local only') ? 'BAD_REQUEST' : 'NETWORK',
           };
         }
         modelTag = status.models[0]?.id;
@@ -236,7 +266,8 @@ export class FastApiManager {
         messages,
         temperature: options.temperature ?? 0.4,
         maxTokens: options.maxTokens ?? 4096,
-        baseUrl: options.ollamaBaseUrl,
+        baseUrl: validatedOllamaUrl,
+        requireLoopback,
         signal: options.signal,
         onDelta: options.onDelta,
       });
@@ -363,29 +394,55 @@ export class FastApiManager {
         continue;
       }
 
-      const result = await client.complete({
-        model: model.modelId,
-        messages,
-        temperature: options.temperature ?? model.temperature,
+      const promptChars = messages.reduce((sum, m) => sum + (m.content?.length || 0), 0);
+      const spendReservation = this.spendGuard.reserveForRequest({
+        modelKey: key,
+        promptChars,
         maxTokens: options.maxTokens ?? model.maxTokens,
-        apiKey,
-        signal: options.signal,
-        onDelta: index === 0 ? options.onDelta : undefined,
       });
+      if (!spendReservation.allowed) {
+        const message = spendReservation.error || 'Estimated monthly cloud spend cap reached.';
+        warnings.push(`${model.name}: ${message}`);
+        lastError = message;
+        lastCode = 'RATE_LIMIT';
+        if (index === 0) {
+          primaryError = message;
+          primaryCode = 'RATE_LIMIT';
+        }
+        break;
+      }
 
-      if (result.ok && result.content?.trim() && !options.signal?.aborted) {
-        return {
-          ok: true,
-          content: result.content || '',
-          modelKey: key,
-          modelId: result.model || model.modelId,
-          provider: model.provider,
-          name: model.name,
-          latencyMs: result.latencyMs,
-          usage: result.usage,
-          usedFallback: index > 0,
-          warnings,
-        };
+      let result: any;
+      let estimatedCostUsd = 0;
+      try {
+        result = await client.complete({
+          model: model.modelId,
+          messages,
+          temperature: options.temperature ?? model.temperature,
+          maxTokens: options.maxTokens ?? model.maxTokens,
+          apiKey,
+          signal: options.signal,
+          onDelta: index === 0 ? options.onDelta : undefined,
+        });
+
+        if (result.ok && result.content?.trim() && !options.signal?.aborted) {
+          estimatedCostUsd = this.spendGuard.settle(spendReservation.reservationId, result.usage);
+          return {
+            ok: true,
+            content: result.content || '',
+            modelKey: key,
+            modelId: result.model || model.modelId,
+            provider: model.provider,
+            name: model.name,
+            latencyMs: result.latencyMs,
+            usage: result.usage,
+            estimatedCostUsd: estimatedCostUsd || undefined,
+            usedFallback: index > 0,
+            warnings,
+          };
+        }
+      } finally {
+        this.spendGuard.release(spendReservation.reservationId);
       }
 
       if (options.signal?.aborted || result.code === 'ABORTED') {
