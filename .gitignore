@@ -30,3 +30,8 @@ Desktop.ini
 # Temporary chrome session profiles
 .chrome-ai-session/
 .chrome-multi-ai-profile/
+
+# Local runtime state & secrets (never commit chats, logs, or billing/bridge artifacts)
+.orchestrator/
+billing_status.json
+omnifree-secrets.json
