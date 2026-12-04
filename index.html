@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Multi-AI Autonomous Development Controller</title>
+    <title>OmniFree · Autonomous Multi-AI Council (by Mahi)</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="alternate icon" href="/favicon.ico" />
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -12,6 +12,159 @@
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      // Fallback mock when running in standard browser/web preview outside Electron desktop harness
+      if (typeof window !== 'undefined' && !window.electronAPI) {
+        const mockTurn = {
+          id: 'turn-1',
+          timestamp: new Date().toISOString(),
+          userPrompt: 'Implement a Zero-Trust JWT Authentication & Token Revocation Engine with Constant-Time Signature Verification, Rate Limiting, and Automated Unit Tests',
+          depthMode: 'deep',
+          leadModel: 'chatgpt',
+          masterAnswer: '### Consensus Master Synthesis (4/4 Quorum • Schema 1.0)\n\n1. **Algorithm Pinning (HS256):** Strictly reject `alg: none` and asymmetric/symmetric key confusion headers prior to digest verification.\n2. **Constant-Time Verification:** Validate equal UTF-8/byte lengths before calling `crypto.timingSafeEqual()` to eliminate timing side-channels.\n3. **Bounded Revocation Cache:** Store revoked `jti` identifiers in a 50,000-entry TTL + LRU eviction structure to prevent memory exhaustion.\n\n**Verification Gate:** 133 / 133 automated suite checks passing • SHA-256 approval signature verified.',
+          consensusScore: 98,
+          quorum: '4/4',
+          status: 'completed',
+          contributions: [
+            {
+              providerId: 'chatgpt',
+              name: 'ChatGPT (Architect)',
+              score: 9.8,
+              latencyMs: 140,
+              response: 'Proposed modular architecture: TokenEngine, RevocationStore with Bloom filter, and Token-bucket rate limiter. Recommended algorithm pinning HS256 and crypto.timingSafeEqual.',
+              critique: 'Agrees on constant-time verification; recommends 50k item LRU bounding on revocation store.'
+            },
+            {
+              providerId: 'gemini',
+              name: 'Gemini (Feasibility)',
+              score: 9.6,
+              latencyMs: 165,
+              response: 'Confirmed browser & node runtime constraints. Verified crypto.timingSafeEqual requires equal buffer length check before call to prevent early-exit timing leaks.',
+              critique: 'Verified 5-second clock skew tolerance on nbf/exp claims.'
+            },
+            {
+              providerId: 'deepseek',
+              name: 'DeepSeek (Code Spec)',
+              score: 9.7,
+              latencyMs: 180,
+              response: 'Provided complete TypeScript interface definitions, constant-time buffer length guard, and automated test matrix with 133 test assertions.',
+              critique: 'Confirmed error handling prevents unhandled exceptions on malformed base64url inputs.'
+            },
+            {
+              providerId: 'claude',
+              name: 'Claude (Auditor)',
+              score: 9.9,
+              latencyMs: 210,
+              response: 'Audited against OWASP Top 10 API Security guidelines. Confirmed zero timing side-channels, bounded memory footprint under 512MB RAM, and 100% test pass rate.',
+              critique: 'Approved final synthesis with 0 security findings.'
+            }
+          ]
+        };
+
+        const mockSession = {
+          id: 'session-jwt-auth',
+          title: 'Zero-Trust JWT Auth & Revocation Engine',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          turns: [mockTurn]
+        };
+
+        let sessions = [mockSession];
+        let isDev = typeof window !== 'undefined' && (window.location.search.includes('dev=true') || window.location.search.includes('cockpit'));
+        if (typeof window !== 'undefined' && window.location.search.includes('council')) isDev = false;
+        try { localStorage.setItem('developerMode', String(isDev)); } catch(e) {}
+
+        let settings = {
+          developerMode: isDev,
+          theme: 'dark',
+          defaultDepthMode: 'deep',
+          defaultLeadModel: 'chatgpt',
+          language: 'bilingual'
+        };
+
+        window.electronAPI = {
+          getAppMetadata: async () => ({ name: 'OmniFree', version: '1.0.0' }),
+          getSessionState: async () => ({
+            stage: 'idle',
+            running: false,
+            paused: false,
+            idea: 'Implement a Zero-Trust JWT Authentication & Token Revocation Engine with Constant-Time Signature Verification, Rate Limiting, and Automated Unit Tests',
+            workspace: 'omnifree',
+            startingProvider: 'gemini',
+            selectedProviders: { chatgpt: true, gemini: true, deepseek: true, claude: true },
+            providerStates: {
+              chatgpt: { id: 'chatgpt', name: 'ChatGPT (Architect)', enabled: true, status: 'ready', quotaProtected: false },
+              gemini: { id: 'gemini', name: 'Gemini (Feasibility)', enabled: true, status: 'ready', quotaProtected: false },
+              deepseek: { id: 'deepseek', name: 'DeepSeek (Code Spec)', enabled: true, status: 'ready', quotaProtected: false },
+              claude: { id: 'claude', name: 'Claude (Auditor)', enabled: true, status: 'ready', quotaProtected: false }
+            },
+            decisionPacket: null,
+            consensusTurns: [],
+            evidence: null,
+            reviewVerdict: null,
+            reviewIteration: 0,
+            maxRetries: 3,
+            cliTool: { name: 'node (v22.x)', version: '22.10.0', available: true },
+            runId: null,
+            collectedEvidence: null,
+            reviewConsensus: null,
+            correctionProposal: null,
+            iterationHistory: [],
+            finalReportPath: null
+          }),
+          checkCliStatus: async () => ({ name: 'node (v22.x)', version: '22.10.0', available: true }),
+          selectWorkspaceDirectory: async () => 'multi-ai-orchestrator',
+          startPipeline: async () => ({ ok: true }),
+          stopPipeline: async () => ({ ok: true }),
+          pausePipeline: async () => ({ ok: true }),
+          resumePipeline: async () => ({ ok: true }),
+          onStateChange: () => () => {},
+          onLogChunk: () => () => {},
+          onProviderStatusChanged: () => () => {},
+          approveDecisionPacket: async () => ({ ok: true }),
+          rejectDecisionPacket: async () => ({ ok: true }),
+          runApprovedExecution: async () => ({ ok: true }),
+          cancelExecution: async () => ({ ok: true }),
+          startAutonomousLoop: async () => ({ ok: true }),
+          approveCorrection: async () => ({ ok: true }),
+          rejectCorrection: async () => ({ ok: true }),
+          openProviderLogin: async () => true,
+          checkProviderStatus: async (id) => ({ id, name: id, enabled: true, status: 'ready', quotaProtected: false }),
+          clearProviderSession: async () => true,
+          sendProviderPrompt: async () => ({ ok: true, response: 'OK' }),
+          toggleShowcaseMode: async () => true,
+          isShowcaseMode: async () => true,
+          getAntigravityBridgeStatus: async () => ({ connected: true, active: true }),
+          sendAntigravityCommand: async () => ({ ok: true }),
+          fastCastCouncil: async () => ({ ok: true, results: {} }),
+          sessionList: async () => sessions.map(s => ({ id: s.id, title: s.title, createdAt: s.createdAt, updatedAt: s.updatedAt, turnCount: s.turns.length })),
+          sessionGet: async (id) => sessions.find(s => s.id === id) || null,
+          sessionCreate: async (title) => {
+            const s = { id: `session-${Date.now()}`, title: title || 'New Discussion', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), turns: [] };
+            sessions.unshift(s);
+            return s;
+          },
+          sessionDelete: async (id) => {
+            sessions = sessions.filter(s => s.id !== id);
+            return true;
+          },
+          sessionRename: async (id, title) => {
+            const s = sessions.find(item => item.id === id);
+            if (s) s.title = title;
+            return true;
+          },
+          settingsGet: async () => settings,
+          settingsSet: async (updates) => {
+            settings = { ...settings, ...updates };
+            return settings;
+          },
+          councilRunQuery: async ({ prompt, depthMode, leadModel, selectedModels }) => {
+            return { ok: true, turn: mockTurn };
+          },
+          onCouncilTurnUpdate: () => () => {}
+        };
+      }
+    </script>
     <script type="module" src="/src/renderer/src/main.tsx"></script>
   </body>
 </html>

@@ -1,75 +1,43 @@
-# 🚀 Multi-AI Autonomous Development Orchestrator
+# ⬡ OmniFree
 
-100% Free, Zero-API-Cost Autonomous Collaboration &amp; Software Development Controller.
-
-Coordinates **ChatGPT**, **Google Gemini**, and **DeepSeek** web sessions via **Chrome DevTools Protocol (CDP)**, synthesizes structured **Decision Packets**, executes implementation tasks directly in **Google Antigravity (`agy -p`)**, and runs an automated **AI Review Feedback Loop**.
-
----
-
-## 🏗️ Architecture &amp; Workflow
-
-```
-┌────────────────────────────────────────────────────────┐
-│ 1. User Mission Input (Web Dashboard :3000)            │
-└──────────────────────────┬─────────────────────────────┘
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ 2. Multi-AI Autonomous Planning (via Chrome CDP)       │
-│    • ChatGPT  ──> System Architecture &amp; Decomposition  │
-│    • Gemini   ──> Feasibility &amp; UX Critique            │
-│    • DeepSeek ──> Edge Cases, Types &amp; Implementation   │
-└──────────────────────────┬─────────────────────────────┘
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ 3. Decision Packet Synthesis                           │
-│    • Agreed Architecture &amp; Acceptance Criteria        │
-│    • Target Files &amp; Automated Test Verification Plan   │
-└──────────────────────────┬─────────────────────────────┘
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ 4. Antigravity Direct Execution                        │
-│    • Runs: agy -p "<task>" --json                      │
-│    • Executes verification tests: npm test             │
-│    • Collects git diff + execution logs                │
-└──────────────────────────┬─────────────────────────────┘
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ 5. AI Closed-Loop Review (ChatGPT Verification)        │
-│    • If APPROVED ──> Pipeline Completed ✓              │
-│    • If REJECTED ──> Feeds diff back to Antigravity ↺ │
-└────────────────────────────────────────────────────────┘
-```
+> **Autonomous Multi-AI Council Workstation · 100% Free Forever**  
+> *Crafted with pride by **Mahi** ([@EHMahi9](https://github.com/EHMahi9))*
 
 ---
 
-## ⚡ Quick Start
+## ⚡ What is OmniFree?
 
-### 1. One-Click Launch (Recommended)
-Double-click `start.bat` in this folder:
-- It launches Chrome with remote debugging on port `9222` (profile: `%USERPROFILE%\.chrome-multi-ai-profile`).
-- Opens tabs for `https://chatgpt.com`, `https://gemini.google.com/app`, and `https://chat.deepseek.com`.
-- Starts the Orchestrator on `http://localhost:3000`.
-- Opens your browser dashboard automatically.
+**OmniFree** is a 100% free, zero-dollar desktop engineering controller that coordinates a council of top-tier open-weights frontier AI models into an autonomous software engineering feedback loop.
 
-### 2. Manual Terminal Launch
-```bash
-# In your terminal
-npm install
+Instead of paying monthly subscriptions or relying on single-model chat interfaces that hallucinate, OmniFree runs a **Mixture-of-Agents (MoA) Council**:
+1. **Lead Architect (Meta Llama 3.3 70B)** — System decomposition, component boundaries, and architecture specs.
+2. **Code Implementation Specialist (Qwen 2.5 Coder 32B)** — Algorithmic rigor, data structures, and production-grade code.
+3. **Deep Reasoning & Verification Auditor (DeepSeek R1)** — Chain-of-thought mathematical proof, edge cases, and test assertions.
+4. **Autonomous Local Execution Agent** — Spawns direct OS tasks in Google Antigravity (`agy -p`), runs automated test suites, and collects real git diffs.
+
+---
+
+## 🏷️ Brand Identity: Strategy 3 Lockup
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│  (∞) [OMNI][FREE]   by Mahi   [● Llama 70B] [● Qwen] [● DeepSeek]│
+└──────────────────────────────────────────────────────────────────┘
+```
+
+- **Emblem:** The Tripartite Aurora Infinity Mark (Cyan `#06b6d4`, Violet `#8b5cf6`, Emerald `#10b981`).
+- **Chassis:** High-tech frosted glass OMNI capsule + illuminated FREE badge.
+- **Attribution:** Clean `by Mahi` badge integrated directly into the desktop titlebar.
+
+---
+
+## 🚀 Quick Start
+
+```powershell
+# 1. Clone & Enter Directory
+cd "d:\Code\NEXT JS\omnifree"
+
+# 2. Build and Launch Desktop Application
+npm run build
 npm start
 ```
-
-### 3. Log in to your accounts
-On first launch, ensure you are logged into your free accounts on:
-1. **ChatGPT**: [chatgpt.com](https://chatgpt.com)
-2. **Gemini**: [gemini.google.com](https://gemini.google.com/app)
-3. **DeepSeek**: [chat.deepseek.com](https://chat.deepseek.com)
-
----
-
-## 📁 Project Structure
-
-- `server.js` — Main HTTP &amp; Server-Sent Events (SSE) controller server.
-- `cdp-engine.js` — Chrome DevTools Protocol automation engine for ChatGPT, Gemini, and DeepSeek tabs.
-- `antigravity-runner.js` — Direct `agy -p` CLI process runner and test execution harness.
-- `public/` — Real-time Web Dashboard (Dark Mode, Mission Control, Terminal Log, Stepper).
-- `start.bat` — 1-click Windows runner script.
