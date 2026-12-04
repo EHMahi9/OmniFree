@@ -19,7 +19,7 @@ fs.writeFileSync(path.join(tempWorkspace, 'README.md'), '# Temp Test Workspace\n
 fs.mkdirSync(path.join(tempWorkspace, 'tests'), { recursive: true });
 fs.writeFileSync(
   path.join(tempWorkspace, 'tests', 'verify.test.mjs'),
-  "import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs'; test('Audit Verification Test: README.md exists', () => { assert.ok(fs.existsSync('README.md')); });\n"
+  "import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs'; test('Audit Verification Test: README.md exists', () => { assert.ok(fs.existsSync('README.md')); process.stdout.write('AUDIT_VERIFY_MARKER\\n'); });\n"
 );
 execSync('git add . && git commit -m "Initial commit"', { cwd: tempWorkspace, stdio: 'ignore' });
 
@@ -66,8 +66,13 @@ test('Integration Audit 4: Execution in isolated temp workspace collects evidenc
   const service = new ExecutionService();
   const logs = [];
 
-  const mockCliCmd = path.join(os.tmpdir(), `audit-mock-cli-${Date.now()}.cmd`);
-  fs.writeFileSync(mockCliCmd, `@echo off\r\necho Mock CLI task finished successfully\r\nexit /b 0\r\n`);
+  const isWin = process.platform === 'win32';
+  const mockCliCmd = path.join(os.tmpdir(), `audit-mock-cli-${Date.now()}.${isWin ? 'cmd' : 'sh'}`);
+  if (isWin) {
+    fs.writeFileSync(mockCliCmd, `@echo off\r\necho Mock CLI task finished successfully\r\nexit /b 0\r\n`);
+  } else {
+    fs.writeFileSync(mockCliCmd, `#!/bin/sh\necho "Mock CLI task finished successfully"\nexit 0\n`, { mode: 0o755 });
+  }
 
   // Mock resolver pointing to isolated mock CLI script
   const mockResolver = {
@@ -90,7 +95,7 @@ test('Integration Audit 4: Execution in isolated temp workspace collects evidenc
         title: 'Verify README exists',
         files: ['README.md'],
         description: 'Verify README.md exists and is readable',
-        testCommand: 'node --test tests/verify.test.mjs',
+        testCommand: 'node --test --test-reporter=tap tests/verify.test.mjs',
       },
     ],
     criteria: ['Verification test passes'],
@@ -117,6 +122,7 @@ test('Integration Audit 4: Execution in isolated temp workspace collects evidenc
     assert.ok(fs.existsSync(evidence.fullLogPath), 'Execution log must exist in .orchestrator/logs');
 
     const logContent = fs.readFileSync(evidence.fullLogPath, 'utf-8');
+    assert.ok(logContent.includes('AUDIT_VERIFY_MARKER'), 'Verification fixture marker must reach evidence log');
     assert.ok(logContent.includes('tests 1'));
     assert.ok(logContent.includes('pass 1'));
     assert.ok(logs.join('').includes('Verification command passed'));

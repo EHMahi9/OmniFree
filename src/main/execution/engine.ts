@@ -231,6 +231,9 @@ export class ExecutionService {
           const parsedCmd = parseAndValidateCommand(task.testCommand);
           if (!parsedCmd.valid || !parsedCmd.executable) {
             onLog(`[Policy Alert] Suggested testCommand "${task.testCommand}" was blocked by safety policy: ${parsedCmd.error}\n`);
+            finalExitCode = 1;
+            overallSuccess = false;
+            break;
           } else {
             onLog(`[Running Verification] Executing test command: ${parsedCmd.executable} ${(parsedCmd.args || []).join(' ')}\n`);
 
@@ -251,14 +254,14 @@ export class ExecutionService {
               overallSuccess = false;
               break;
             } else {
-              onLog(`✔ Verification command passed!\n`);
+              onLog(`[OK] Verification command passed!\n`);
             }
           }
         }
       }
     } finally {
       clearTimeout(watchdogTimer);
-      logStream.end();
+      await new Promise<void>((resolve) => logStream.end(() => resolve()));
     }
 
     // ------------------------------------------------------------------------
@@ -349,7 +352,7 @@ export class ExecutionService {
 
       child.on('close', (code) => {
         this.activeChild = null;
-        resolve({ success: code === 0, exitCode: code ?? 0 });
+        resolve({ success: code === 0, exitCode: code ?? 1 });
       });
     });
   }
@@ -371,18 +374,27 @@ export class ExecutionService {
       }
 
       let child: ChildProcess;
+      const childEnv = { ...process.env };
+      if (runner.toLowerCase() === 'node') {
+        delete childEnv.NODE_TEST_CONTEXT;
+        delete childEnv.NODE_V8_COVERAGE;
+        if (process.versions.electron) childEnv.ELECTRON_RUN_AS_NODE = '1';
+      }
       if (isWin && runner.endsWith('.cmd')) {
         const formattedArgs = args.map(quoteCmdArg);
         const fullCmdLine = `""${runner}" ${formattedArgs.join(' ')}"`;
         child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', fullCmdLine], {
           cwd,
+          env: childEnv,
           shell: false,
           windowsVerbatimArguments: true,
           windowsHide: true,
         });
       } else {
-        child = spawn(runner, args, {
+        const execTarget = runner.toLowerCase() === 'node' ? process.execPath : runner;
+        child = spawn(execTarget, args, {
           cwd,
+          env: childEnv,
           shell: false,
         });
       }
@@ -394,7 +406,7 @@ export class ExecutionService {
 
       child.on('close', (code) => {
         this.activeChild = null;
-        resolve({ success: code === 0, exitCode: code ?? 0 });
+        resolve({ success: code === 0, exitCode: code ?? 1 });
       });
 
       child.on('error', () => {

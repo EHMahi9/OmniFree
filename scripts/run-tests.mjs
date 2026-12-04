@@ -10,7 +10,7 @@ const projectRoot = path.resolve(__dirname, '..');
 const testDir = path.join(projectRoot, 'tests');
 const testFiles = fs
   .readdirSync(testDir)
-  .filter((f) => f.endsWith('.test.mjs'))
+  .filter((f) => f.endsWith('.test.mjs') || f === 'integration.audit.mjs')
   .sort()
   .map((f) => path.join('tests', f));
 
