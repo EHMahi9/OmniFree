@@ -1,11 +1,14 @@
 import { BaseProviderAdapter } from './base';
 import type { ProviderId, ProviderStatusType } from '../../shared/types';
+import { buildDeepSeekSendScript } from './deepseek-dom';
 
 export class DeepSeekAdapter extends BaseProviderAdapter {
   public readonly id: ProviderId = 'deepseek';
   public readonly name = 'DeepSeek (Code Spec)';
   public readonly loginUrl = 'https://chat.deepseek.com';
   public readonly quotaProtected = false;
+
+  private activeSubmissionPrompt: string | null = null;
 
   public async checkStatus(): Promise<ProviderStatusType> {
     if (!this.window || this.window.isDestroyed()) {
@@ -50,9 +53,10 @@ export class DeepSeekAdapter extends BaseProviderAdapter {
         // 3. Prompt Input Detection
         const inputSelectors = [
           '#chat-input',
-          'textarea[placeholder*="DeepSeek"]',
-          'textarea[placeholder*="Message"]',
+          'textarea[placeholder*="DeepSeek" i]',
+          'textarea[placeholder*="Message" i]',
           'textarea[class*="chat-input"]',
+          'div[class*="input-box"] textarea',
           'textarea'
         ];
         const hasPromptInput = inputSelectors.some(sel => {
@@ -124,110 +128,68 @@ export class DeepSeekAdapter extends BaseProviderAdapter {
   public async sendPrompt(
     prompt: string
   ): Promise<{ ok: boolean; response?: string; error?: string }> {
+    if (this.activeSubmissionPrompt === prompt) {
+      return {
+        ok: false,
+        error: 'A submission for this prompt is already in progress. Please wait for the current turn to complete.'
+      };
+    }
+
     if (this.status !== 'ready') {
       const current = await this.checkStatus();
       if (current !== 'ready') {
         return {
           ok: false,
-          error: `DeepSeek session is not ready (Status: ${this.status}). ${this.lastMessage || ''}`
+          error: `DeepSeek session is not ready (Status: ${this.status.toUpperCase()}). ${this.lastMessage || ''}`
         };
       }
     }
 
-    // Step 1: Input prompt into DeepSeek chat textarea
-    const inputScript = `
-      (() => {
-        const input = document.querySelector('#chat-input') ||
-          document.querySelector('textarea[placeholder*="DeepSeek"]') ||
-          document.querySelector('textarea');
-        if (!input) return { ok: false, error: 'DeepSeek chat textarea not found.' };
+    this.activeSubmissionPrompt = prompt;
 
-        input.focus();
-        // Use HTMLTextAreaElement prototype setter to trigger React internal state updates
-        const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-        if (nativeSetter) {
-          nativeSetter.call(input, ${JSON.stringify(prompt)});
-        } else {
-          input.value = ${JSON.stringify(prompt)};
+    try {
+      this.setStatus('sending', 'Staging prompt into DeepSeek textarea and submitting...');
+
+      // Execute browser-side prompt staging, resilient send click, and observable verification
+      const sendScript = buildDeepSeekSendScript(prompt);
+      const submissionResult = await this.evaluate<{
+        ok: boolean;
+        stage: string;
+        signal?: string;
+        error?: string;
+      }>(sendScript, 18000);
+
+      if (!submissionResult || !submissionResult.ok) {
+        // Fallback: Try native trusted Return key event via Electron webContents
+        if (this.window && !this.window.isDestroyed()) {
+          this.window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+          this.window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
         }
-        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(prompt)} }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        return { ok: true };
-      })()
-    `;
 
-    const inputResult = await this.evaluate<{ ok: boolean; error?: string }>(inputScript);
-    if (!inputResult || !inputResult.ok) {
-      return { ok: false, error: inputResult?.error || 'Failed to populate DeepSeek textarea.' };
+        const errorMsg =
+          submissionResult?.error ||
+          'Prompt inserted into DeepSeek textarea. Please click Send in the DeepSeek window.';
+
+        this.setStatus('manual_intervention_required', errorMsg);
+        return {
+          ok: false,
+          error: errorMsg
+        };
+      }
+
+      this.setStatus('awaiting_response', 'Prompt submitted. Awaiting DeepSeek response...');
+
+      const responseResult = await this.waitForResponse();
+      if (responseResult.ok) {
+        this.setStatus('ready', 'Response received.');
+      } else {
+        this.setStatus('error', responseResult.error || 'Response extraction failed.');
+      }
+
+      return responseResult;
+    } finally {
+      this.activeSubmissionPrompt = null;
     }
-
-    await new Promise((r) => setTimeout(r, 400));
-
-    // Step 2: Click DeepSeek send button or trigger Enter submission with bounded retry
-    const clickScript = `
-      (() => {
-        return new Promise((resolve) => {
-          const startTime = Date.now();
-          const checkSend = () => {
-            const sendSelectors = [
-              'div[class*="send-btn"]',
-              'div[class*="send-button"]',
-              'div[role="button"][class*="send"]',
-              'button[aria-label*="Send" i]',
-              'button[aria-label*="发送"]',
-              'button[class*="send"]',
-              '#chat-input ~ div[role="button"]',
-              'div[class*="input-box"] div[role="button"]',
-              '.ds-icon-button'
-            ];
-
-            let targetBtn = null;
-            for (const sel of sendSelectors) {
-              const btn = document.querySelector(sel);
-              if (btn) {
-                targetBtn = btn;
-                const isDisabled = btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true';
-                if (!isDisabled) {
-                  btn.click();
-                  resolve({ ok: true });
-                  return;
-                }
-              }
-            }
-
-            // Fallback: Dispatch Enter key event on the textarea
-            const input = document.querySelector('#chat-input') || document.querySelector('textarea');
-            if (input && (input.value || '').trim().length > 0) {
-              input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-              input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-              resolve({ ok: true, via: 'enter_key' });
-              return;
-            }
-
-            if (Date.now() - startTime < 3000) {
-              setTimeout(checkSend, 150);
-            } else {
-              if (targetBtn) {
-                targetBtn.click();
-                resolve({ ok: true });
-              } else {
-                resolve({ ok: false, error: 'DeepSeek send button not found or remained disabled after 3s.' });
-              }
-            }
-          };
-
-          checkSend();
-        });
-      })()
-    `;
-
-    const clickResult = await this.evaluate<{ ok: boolean; error?: string }>(clickScript);
-    if (!clickResult || !clickResult.ok) {
-      return { ok: false, error: clickResult?.error || 'Failed to click DeepSeek send button.' };
-    }
-
-    // Step 3: Wait for DeepSeek response completion
-    return await this.waitForResponse();
   }
 
   private async waitForResponse(maxWaitSeconds = 120): Promise<{ ok: boolean; response?: string; error?: string }> {

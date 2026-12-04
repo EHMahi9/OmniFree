@@ -211,7 +211,7 @@ export abstract class BaseProviderAdapter {
   /**
    * Safely executes JavaScript inside the provider webContents with timeout and error handling.
    */
-  protected async evaluate<T>(script: string, timeoutMs = 8000): Promise<T | null> {
+  public async evaluate<T>(script: string, timeoutMs = 8000): Promise<T | null> {
     if (!this.window || this.window.isDestroyed()) {
       return null;
     }
@@ -225,6 +225,27 @@ export abstract class BaseProviderAdapter {
     } catch (err: any) {
       console.warn(`[${this.id}] JavaScript evaluation error:`, err.message);
       return null;
+    }
+  }
+
+  /**
+   * Navigates the provider window to a specific URL and waits for page load.
+   */
+  public async navigateTo(url: string): Promise<boolean> {
+    if (!this.window || this.window.isDestroyed()) {
+      await this.initialize();
+    }
+    if (!this.window || this.window.isDestroyed()) {
+      return false;
+    }
+
+    try {
+      await this.window.loadURL(url);
+      await this.checkStatus();
+      return true;
+    } catch (err: any) {
+      console.warn(`[${this.id}] Navigation to ${url} failed:`, err.message);
+      return false;
     }
   }
 

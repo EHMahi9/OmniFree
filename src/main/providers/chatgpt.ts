@@ -189,13 +189,20 @@ export class ChatGPTAdapter extends BaseProviderAdapter {
         stage: string;
         actionTaken?: string;
         signal?: string;
+        baseline?: { count: number; text: string };
         error?: string;
       }>(sendScript, 18000);
 
       if (!submissionResult || !submissionResult.ok) {
+        // Try native trusted Return key event via Electron webContents
+        if (this.window && !this.window.isDestroyed()) {
+          this.window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+          this.window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+        }
+
         const errorMsg =
           submissionResult?.error ||
-          'Prompt inserted but submission could not be confirmed. Open the ChatGPT window and send or verify the message manually.';
+          'Prompt inserted into composer. Please click Send in the ChatGPT window.';
 
         this.setStatus('manual_intervention_required', errorMsg);
         return {
@@ -208,7 +215,10 @@ export class ChatGPTAdapter extends BaseProviderAdapter {
       this.setStatus('awaiting_response', 'Prompt submitted. Awaiting ChatGPT response...');
 
       // Wait for streaming response to finish and extract content
-      const responseResult = await this.waitForResponse();
+      const responseResult = await this.waitForResponse(
+        submissionResult.baseline?.count || 0,
+        submissionResult.baseline?.text || ''
+      );
       if (responseResult.ok) {
         this.setStatus('ready', 'Response received.');
       } else {
@@ -224,7 +234,11 @@ export class ChatGPTAdapter extends BaseProviderAdapter {
   /**
    * Polls the page for assistant message generation completion.
    */
-  private async waitForResponse(maxWaitSeconds = 120): Promise<{ ok: boolean; response?: string; error?: string }> {
+  private async waitForResponse(
+    initialCount = 0,
+    initialText = '',
+    maxWaitSeconds = 120
+  ): Promise<{ ok: boolean; response?: string; error?: string }> {
     const startTime = Date.now();
     let hasStartedStreaming = false;
     let previousText = '';
@@ -248,26 +262,18 @@ export class ChatGPTAdapter extends BaseProviderAdapter {
           });
 
           // Find the latest assistant message
-          const bubbleSelectors = [
-            '[data-message-author-role="assistant"] .markdown',
-            '[data-message-author-role="assistant"]',
-            'article[data-testid*="conversation-turn"] .markdown',
-            '[data-content-search-unit-key$=":assistant"]',
-            '[data-chatgpt-search-unit-key$=":assistant"]'
-          ];
-
-          let lastBubble = null;
-          for (const sel of bubbleSelectors) {
-            const bubbles = Array.from(document.querySelectorAll(sel));
-            if (bubbles.length > 0) {
-              lastBubble = bubbles[bubbles.length - 1];
-              break;
-            }
-          }
-
+          const assistantBubbles = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
+          let count = assistantBubbles.length;
           let text = '';
-          if (lastBubble) {
-            text = lastBubble.innerText || lastBubble.textContent || '';
+          if (assistantBubbles.length > 0) {
+            const lastAssistant = assistantBubbles[assistantBubbles.length - 1];
+            const md = lastAssistant.querySelector('.markdown') || lastAssistant.querySelector('[data-composer-markdown]');
+            if (md) {
+              text = (md.innerText || md.textContent || '').trim();
+            } else {
+              const raw = (lastAssistant.innerText || lastAssistant.textContent || '').trim();
+              text = raw.replace(/^ChatGPT said:\s*/i, '').trim();
+            }
           }
 
           // Check for completion action buttons (Copy turn action button, thumbs up/down, share)
@@ -282,8 +288,9 @@ export class ChatGPTAdapter extends BaseProviderAdapter {
           return {
             isStreaming,
             hasCompletionSignal,
-            hasContent: text.trim().length > 0,
-            text: text.trim()
+            count,
+            hasContent: text.length > 0,
+            text
           };
         })()
       `;
@@ -291,34 +298,61 @@ export class ChatGPTAdapter extends BaseProviderAdapter {
       const poll = await this.evaluate<{
         isStreaming: boolean;
         hasCompletionSignal: boolean;
+        count: number;
         hasContent: boolean;
         text: string;
       }>(pollScript);
       if (!poll) continue;
 
-      if (poll.isStreaming || poll.hasContent) {
+      const isMeaningful =
+        poll.text.length > 10 &&
+        !/^ChatGPT\s*$/i.test(poll.text) &&
+        poll.text !== 'ChatGPT said:ChatGPT';
+
+      const isNewMessage = (poll.count > initialCount || isMeaningful) && poll.text !== initialText;
+
+      if (poll.isStreaming || (isMeaningful && isNewMessage)) {
         hasStartedStreaming = true;
       }
 
-      if (poll.hasContent && poll.text === previousText) {
+      if (hasStartedStreaming && isMeaningful && poll.text === previousText) {
         stableTicks++;
       } else {
         stableTicks = 0;
-        previousText = poll.text;
+        if (isMeaningful) {
+          previousText = poll.text;
+        }
       }
 
-      // Condition 1: Streaming finished and completion action button is present
-      if (hasStartedStreaming && !poll.isStreaming && poll.hasCompletionSignal && poll.hasContent) {
+      // Condition 1: Streaming finished, completion action button present, and response is meaningful
+      if (
+        hasStartedStreaming &&
+        !poll.isStreaming &&
+        poll.hasCompletionSignal &&
+        isMeaningful &&
+        poll.text !== initialText
+      ) {
         return { ok: true, response: poll.text };
       }
 
-      // Condition 2: Streaming finished and text has stabilized for >= 2 seconds
-      if (hasStartedStreaming && !poll.isStreaming && stableTicks >= 2 && poll.hasContent) {
+      // Condition 2: Streaming finished, text stabilized for >= 4 seconds, and response is meaningful
+      if (
+        hasStartedStreaming &&
+        !poll.isStreaming &&
+        stableTicks >= 4 &&
+        isMeaningful &&
+        poll.text !== initialText
+      ) {
         return { ok: true, response: poll.text };
       }
 
-      // Condition 3: Fast finish - substantial response (> 50 chars) and stable/completed
-      if (!poll.isStreaming && (poll.hasCompletionSignal || stableTicks >= 2) && poll.text.length > 50) {
+      // Condition 3: Substantial new response (> 100 chars) that has stabilized
+      if (
+        !poll.isStreaming &&
+        stableTicks >= 3 &&
+        poll.text.length > 100 &&
+        poll.text !== initialText
+      ) {
         return { ok: true, response: poll.text };
       }
     }

@@ -424,6 +424,31 @@ export function buildClientSideSendScript(prompt: string): string {
         .replace(/\\n{2,}/g, '\\n')
         .trim();
 
+      // 0. Auto-continue shared conversation if on /share/ page
+      const continueBtn = Array.from(document.querySelectorAll('button, a')).find((el) => {
+        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        return t.includes('continue this conversation') || t.includes('continue conversation');
+      });
+      if (continueBtn && visible(continueBtn)) {
+        continueBtn.click();
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+
+      // Pre-submission baseline snapshot: count existing assistant messages & get latest text
+      const assistantBubbles = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
+      let initialAssistantCount = assistantBubbles.length;
+      let initialAssistantText = '';
+      if (initialAssistantCount > 0) {
+        const last = assistantBubbles[initialAssistantCount - 1];
+        const md = last.querySelector('.markdown') || last.querySelector('[data-composer-markdown]');
+        if (md) {
+          initialAssistantText = (md.innerText || md.textContent || '').trim();
+        } else {
+          const raw = (last.innerText || last.textContent || '').trim();
+          initialAssistantText = raw.replace(/^ChatGPT said:\\s*/i, '').trim();
+        }
+      }
+
       // 1. Count existing user messages to establish baseline
       const userSelectors = [
         '[data-message-author-role="user"]',
@@ -693,7 +718,11 @@ export function buildClientSideSendScript(prompt: string): string {
         ok: true,
         stage: 'submitted',
         actionTaken,
-        signal: confirmSignal
+        signal: confirmSignal,
+        baseline: {
+          count: initialAssistantCount,
+          text: initialAssistantText
+        }
       };
     })()
   `;

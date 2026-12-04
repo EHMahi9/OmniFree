@@ -1,11 +1,14 @@
 import { BaseProviderAdapter } from './base';
 import type { ProviderId, ProviderStatusType } from '../../shared/types';
+import { buildGeminiSendScript } from './gemini-dom';
 
 export class GeminiAdapter extends BaseProviderAdapter {
   public readonly id: ProviderId = 'gemini';
   public readonly name = 'Gemini (Feasibility)';
   public readonly loginUrl = 'https://gemini.google.com';
   public readonly quotaProtected = false;
+
+  private activeSubmissionPrompt: string | null = null;
 
   public async checkStatus(): Promise<ProviderStatusType> {
     if (!this.window || this.window.isDestroyed()) {
@@ -38,7 +41,7 @@ export class GeminiAdapter extends BaseProviderAdapter {
         // 1. Sign-In Detection on gemini.google.com landing
         const loginSelectors = [
           'a[href*="accounts.google.com"]',
-          'button[aria-label*="Sign in"]',
+          'button[aria-label*="Sign in" i]',
           'a[data-g-action="sign in"]',
           '.sign-in-button'
         ];
@@ -49,7 +52,8 @@ export class GeminiAdapter extends BaseProviderAdapter {
           'rich-textarea div[contenteditable="true"]',
           'div[contenteditable="true"][role="textbox"]',
           'div.ql-editor[contenteditable="true"]',
-          'textarea[aria-label*="prompt"]'
+          'textarea[aria-label*="prompt" i]',
+          'textarea'
         ];
         const hasPromptInput = inputSelectors.some(sel => {
           const el = document.querySelector(sel);
@@ -116,106 +120,68 @@ export class GeminiAdapter extends BaseProviderAdapter {
   public async sendPrompt(
     prompt: string
   ): Promise<{ ok: boolean; response?: string; error?: string }> {
+    if (this.activeSubmissionPrompt === prompt) {
+      return {
+        ok: false,
+        error: 'A submission for this prompt is already in progress. Please wait for the current turn to complete.'
+      };
+    }
+
     if (this.status !== 'ready') {
       const current = await this.checkStatus();
       if (current !== 'ready') {
         return {
           ok: false,
-          error: `Gemini session is not ready (Status: ${this.status}). ${this.lastMessage || ''}`
+          error: `Gemini session is not ready (Status: ${this.status.toUpperCase()}). ${this.lastMessage || ''}`
         };
       }
     }
 
-    // Step 1: Input prompt into Gemini contenteditable textbox with Quill/Angular paragraph support
-    const inputScript = `
-      (() => {
-        const input = document.querySelector('rich-textarea div[contenteditable="true"]') ||
-          document.querySelector('div.ql-editor[contenteditable="true"]') ||
-          document.querySelector('div[contenteditable="true"][role="textbox"]') ||
-          document.querySelector('div[contenteditable="true"]');
-        if (!input) return { ok: false, error: 'Gemini prompt input element not found.' };
+    this.activeSubmissionPrompt = prompt;
 
-        input.focus();
-        // Trusted-Types-safe clear & paragraph structure for Quill delta sync
-        input.replaceChildren();
-        const lines = ${JSON.stringify(prompt)}.split('\\n');
-        const fragment = document.createDocumentFragment();
-        for (const line of lines) {
-          const p = document.createElement('p');
-          p.textContent = line || '\\u00A0';
-          fragment.appendChild(p);
+    try {
+      this.setStatus('sending', 'Staging prompt into Gemini composer and submitting...');
+
+      // Execute browser-side prompt staging, resilient send click, and observable verification
+      const sendScript = buildGeminiSendScript(prompt);
+      const submissionResult = await this.evaluate<{
+        ok: boolean;
+        stage: string;
+        signal?: string;
+        error?: string;
+      }>(sendScript, 18000);
+
+      if (!submissionResult || !submissionResult.ok) {
+        // Fallback: Try native trusted Return key event via Electron webContents
+        if (this.window && !this.window.isDestroyed()) {
+          this.window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+          this.window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
         }
-        input.appendChild(fragment);
 
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(prompt)} }));
-        return { ok: true };
-      })()
-    `;
+        const errorMsg =
+          submissionResult?.error ||
+          'Prompt inserted into Gemini composer. Please click Send in the Gemini window.';
 
-    const inputResult = await this.evaluate<{ ok: boolean; error?: string }>(inputScript);
-    if (!inputResult || !inputResult.ok) {
-      return { ok: false, error: inputResult?.error || 'Failed to populate Gemini prompt textarea.' };
+        this.setStatus('manual_intervention_required', errorMsg);
+        return {
+          ok: false,
+          error: errorMsg
+        };
+      }
+
+      this.setStatus('awaiting_response', 'Prompt submitted. Awaiting Gemini response...');
+
+      const responseResult = await this.waitForResponse();
+      if (responseResult.ok) {
+        this.setStatus('ready', 'Response received.');
+      } else {
+        this.setStatus('error', responseResult.error || 'Response extraction failed.');
+      }
+
+      return responseResult;
+    } finally {
+      this.activeSubmissionPrompt = null;
     }
-
-    await new Promise((r) => setTimeout(r, 400));
-
-    // Step 2: Click Gemini send button with bounded retry for Angular state update
-    const clickScript = `
-      (() => {
-        return new Promise((resolve) => {
-          const startTime = Date.now();
-          const checkSend = () => {
-            const sendSelectors = [
-              'button.send-button',
-              'button[aria-label*="Send message" i]',
-              'button[aria-label*="Send" i]',
-              'button[aria-label*="전송"]',
-              'button[data-mat-icon-name="send"]',
-              '.send-button-container button',
-              'button mat-icon[data-mat-icon-name="send"]',
-              '.action-wrapper button[aria-label]',
-              '.input-area-container button.send'
-            ];
-
-            let targetBtn = null;
-            for (const sel of sendSelectors) {
-              const btn = document.querySelector(sel);
-              if (btn) {
-                targetBtn = btn;
-                const isDisabled = btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true';
-                if (!isDisabled) {
-                  btn.click();
-                  resolve({ ok: true });
-                  return;
-                }
-              }
-            }
-
-            if (Date.now() - startTime < 3000) {
-              setTimeout(checkSend, 150);
-            } else {
-              if (targetBtn) {
-                targetBtn.click();
-                resolve({ ok: true });
-              } else {
-                resolve({ ok: false, error: 'Gemini send button not found or remained disabled after 3s.' });
-              }
-            }
-          };
-
-          checkSend();
-        });
-      })()
-    `;
-
-    const clickResult = await this.evaluate<{ ok: boolean; error?: string }>(clickScript);
-    if (!clickResult || !clickResult.ok) {
-      return { ok: false, error: clickResult?.error || 'Failed to click Gemini send button.' };
-    }
-
-    // Step 3: Wait for Gemini response completion
-    return await this.waitForResponse();
   }
 
   private async waitForResponse(maxWaitSeconds = 120): Promise<{ ok: boolean; response?: string; error?: string }> {

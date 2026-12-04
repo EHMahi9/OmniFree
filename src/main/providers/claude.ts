@@ -1,11 +1,14 @@
 import { BaseProviderAdapter } from './base';
 import type { ProviderId, ProviderStatusType } from '../../shared/types';
+import { buildClaudeSendScript } from './claude-dom';
 
 export class ClaudeAdapter extends BaseProviderAdapter {
   public readonly id: ProviderId = 'claude';
   public readonly name = 'Claude (Auditor)';
   public readonly loginUrl = 'https://claude.ai';
   public readonly quotaProtected = true;
+
+  private activeSubmissionPrompt: string | null = null;
 
   constructor() {
     super();
@@ -55,8 +58,9 @@ export class ClaudeAdapter extends BaseProviderAdapter {
         // 3. Prompt Input Detection in Claude
         const inputSelectors = [
           'div[contenteditable="true"].ProseMirror',
-          'div[contenteditable="true"]',
-          'fieldset div[contenteditable="true"]'
+          'fieldset div[contenteditable="true"]',
+          'div[contenteditable="true"][role="textbox"]',
+          'div[contenteditable="true"]'
         ];
         const hasPromptInput = inputSelectors.some(sel => {
           const el = document.querySelector(sel);
@@ -111,6 +115,13 @@ export class ClaudeAdapter extends BaseProviderAdapter {
   public async sendPrompt(
     prompt: string
   ): Promise<{ ok: boolean; response?: string; error?: string }> {
+    if (this.activeSubmissionPrompt === prompt) {
+      return {
+        ok: false,
+        error: 'A submission for this prompt is already in progress. Please wait for the current turn to complete.'
+      };
+    }
+
     if (this.status !== 'ready') {
       const current = await this.checkStatus();
       if (current !== 'ready') {
@@ -121,49 +132,51 @@ export class ClaudeAdapter extends BaseProviderAdapter {
       }
     }
 
-    // Step 1: Input prompt into Claude ProseMirror editor
-    const inputScript = `
-      (() => {
-        const input = document.querySelector('div[contenteditable="true"].ProseMirror') ||
-          document.querySelector('div[contenteditable="true"]');
-        if (!input) return { ok: false, error: 'Claude prompt input element not found.' };
+    this.activeSubmissionPrompt = prompt;
 
-        input.focus();
-        input.textContent = ${JSON.stringify(prompt)};
-        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
-        return { ok: true };
-      })()
-    `;
+    try {
+      this.setStatus('sending', 'Staging prompt into Claude ProseMirror editor and submitting...');
 
-    const inputResult = await this.evaluate<{ ok: boolean; error?: string }>(inputScript);
-    if (!inputResult || !inputResult.ok) {
-      return { ok: false, error: inputResult?.error || 'Failed to populate Claude editor.' };
-    }
+      // Execute browser-side prompt staging, resilient send click, and observable verification
+      const sendScript = buildClaudeSendScript(prompt);
+      const submissionResult = await this.evaluate<{
+        ok: boolean;
+        stage: string;
+        signal?: string;
+        error?: string;
+      }>(sendScript, 18000);
 
-    await new Promise((r) => setTimeout(r, 400));
-
-    // Step 2: Click Claude send button
-    const clickScript = `
-      (() => {
-        const sendBtn = document.querySelector('button[aria-label*="Send Message"]') ||
-          document.querySelector('button[aria-label*="Send"]');
-        if (!sendBtn) return { ok: false, error: 'Claude send button not found.' };
-        if (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true') {
-          return { ok: false, error: 'Send button is disabled.' };
+      if (!submissionResult || !submissionResult.ok) {
+        // Fallback: Try native trusted Return key event via Electron webContents
+        if (this.window && !this.window.isDestroyed()) {
+          this.window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+          this.window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
         }
 
-        sendBtn.click();
-        return { ok: true };
-      })()
-    `;
+        const errorMsg =
+          submissionResult?.error ||
+          'Prompt inserted into Claude editor. Please click Send in the Claude window.';
 
-    const clickResult = await this.evaluate<{ ok: boolean; error?: string }>(clickScript);
-    if (!clickResult || !clickResult.ok) {
-      return { ok: false, error: clickResult?.error || 'Failed to click Claude send button.' };
+        this.setStatus('manual_intervention_required', errorMsg);
+        return {
+          ok: false,
+          error: errorMsg
+        };
+      }
+
+      this.setStatus('awaiting_response', 'Prompt submitted. Awaiting Claude response...');
+
+      const responseResult = await this.waitForResponse();
+      if (responseResult.ok) {
+        this.setStatus('ready', 'Response received.');
+      } else {
+        this.setStatus('error', responseResult.error || 'Response extraction failed.');
+      }
+
+      return responseResult;
+    } finally {
+      this.activeSubmissionPrompt = null;
     }
-
-    // Step 3: Wait for Claude response completion
-    return await this.waitForResponse();
   }
 
   private async waitForResponse(maxWaitSeconds = 120): Promise<{ ok: boolean; response?: string; error?: string }> {

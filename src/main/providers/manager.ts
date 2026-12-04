@@ -205,6 +205,38 @@ export class ProviderSessionManager {
     return await provider.sendPrompt(prompt);
   }
 
+  public async broadcastPrompt(
+    prompt: string,
+    targets?: ProviderId[]
+  ): Promise<Record<ProviderId, { ok: boolean; response?: string; error?: string; latencyMs: number }>> {
+    const list: ProviderId[] = targets && targets.length > 0
+      ? targets
+      : ['chatgpt', 'gemini', 'deepseek', 'claude'];
+
+    const results: Partial<Record<ProviderId, { ok: boolean; response?: string; error?: string; latencyMs: number }>> = {};
+
+    await Promise.all(
+      list.map(async (id) => {
+        const start = Date.now();
+        try {
+          const res = await this.sendPrompt(id, prompt);
+          results[id] = {
+            ...res,
+            latencyMs: Date.now() - start,
+          };
+        } catch (err: any) {
+          results[id] = {
+            ok: false,
+            error: err.message || 'Execution failed',
+            latencyMs: Date.now() - start,
+          };
+        }
+      })
+    );
+
+    return results as Record<ProviderId, { ok: boolean; response?: string; error?: string; latencyMs: number }>;
+  }
+
   public getAllStates(): Record<ProviderId, ProviderState> {
     if (this.showcaseMode) {
       return {
