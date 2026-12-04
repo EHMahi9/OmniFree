@@ -1,0 +1,336 @@
+import test, { afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  extractArtifactsFromMarkdown,
+} from '../dist-electron/shared/artifacts.js';
+import {
+  isOllamaEngine,
+  isPolicyAllowed,
+} from '../dist-electron/shared/models.js';
+import {
+  OllamaProvider,
+  normalizeOllamaBaseUrl,
+} from '../dist-electron/main/providers/ollama-provider.js';
+import { FastApiManager } from '../dist-electron/main/providers/api-manager.js';
+import { CouncilEngine } from '../dist-electron/main/consensus/council-engine.js';
+import { ProjectIndexService } from '../dist-electron/main/workspace/project-index.js';
+import { ArtifactStore } from '../dist-electron/main/sessions/artifact-store.js';
+
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
+
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function jsonResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+test('OllamaProvider: normalizes baseUrl and discovers local models via /api/tags', async () => {
+  assert.equal(normalizeOllamaBaseUrl('127.0.0.1:11434/'), 'http://127.0.0.1:11434');
+  assert.throws(() => normalizeOllamaBaseUrl('ftp://localhost:11434'));
+
+  globalThis.fetch = async (url) => {
+    assert.equal(String(url), 'http://127.0.0.1:11434/api/tags');
+    return jsonResponse({
+      models: [
+        {
+          name: 'qwen2.5-coder:7b',
+          size: 4683075271,
+          details: { parameter_size: '7.6B', quantization_level: 'Q4_K_M', family: 'qwen2' },
+        },
+      ],
+    });
+  };
+
+  const ollama = new OllamaProvider();
+  const status = await ollama.checkStatus();
+  assert.equal(status.ok, true);
+  assert.equal(status.models.length, 1);
+  assert.equal(status.models[0].id, 'qwen2.5-coder:7b');
+  assert.equal(status.models[0].parameterSize, '7.6B');
+});
+
+test('OllamaProvider: streams SSE deltas and supports user abort', async () => {
+  const encoder = new TextEncoder();
+  const controller = new AbortController();
+
+  globalThis.fetch = async (_url, init) => {
+    const stream = new ReadableStream({
+      start(c) {
+        c.enqueue(encoder.encode('data: {"model":"llama3.2","choices":[{"delta":{"content":"Offline "}}]}\n\n'));
+        setTimeout(() => controller.abort(), 15);
+        init.signal.addEventListener('abort', () => {
+          try { c.error(new DOMException('aborted', 'AbortError')); } catch {}
+        });
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+
+  const ollama = new OllamaProvider('http://127.0.0.1:11434');
+  const seen = [];
+  const res = await ollama.complete({
+    model: 'llama3.2',
+    messages: [{ role: 'user', content: 'hello' }],
+    signal: controller.signal,
+    onDelta: (d) => seen.push(d),
+  });
+
+  assert.equal(seen[0], 'Offline ');
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'ABORTED');
+});
+
+test('RoutingPolicy: local_only blocks cloud calls and executes offline via Ollama; free_cloud blocks paid escalation', async () => {
+  assert.equal(isOllamaEngine('ollama'), true);
+  assert.equal(isOllamaEngine('ollama:qwen2.5:7b'), true);
+  assert.equal(isPolicyAllowed('local_only', 'ollama', 'free'), true);
+  assert.equal(isPolicyAllowed('local_only', 'groq', 'free'), false);
+  assert.equal(isPolicyAllowed('free_cloud', 'openrouter', 'pro'), false);
+  assert.equal(isPolicyAllowed('paid_cloud', 'openrouter', 'pro'), true);
+
+  let fetchCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    fetchCalls += 1;
+    assert.match(String(url), /^http:\/\/127\.0\.0\.1:11434\//);
+    if (String(url).endsWith('/api/tags')) {
+      return jsonResponse({ models: [{ name: 'qwen2.5:7b' }] });
+    }
+    const body = JSON.parse(init.body);
+    return jsonResponse({
+      model: body.model,
+      choices: [{ message: { content: 'Local offline answer' } }],
+      usage: { prompt_tokens: 8, completion_tokens: 12, total_tokens: 20 },
+    });
+  };
+
+  const api = new FastApiManager('groq-key', 'openrouter-key', 'http://127.0.0.1:11434');
+
+  // Cloud model blocked cleanly without hitting network under local_only
+  const blockedCloud = await api.queryModel({
+    modelKey: 'gpt-oss-120b',
+    prompt: 'hi',
+    routingPolicy: 'local_only',
+  });
+  assert.equal(blockedCloud.ok, false);
+  assert.equal(blockedCloud.code, 'BAD_REQUEST');
+  assert.equal(fetchCalls, 0);
+
+  // Paid model blocked cleanly under free_cloud
+  const blockedPaid = await api.queryModel({
+    modelKey: 'qwen3-coder',
+    prompt: 'hi',
+    routingPolicy: 'free_cloud',
+  });
+  assert.equal(blockedPaid.ok, false);
+  assert.equal(blockedPaid.code, 'BAD_REQUEST');
+  assert.equal(fetchCalls, 0);
+
+  // Local Ollama runs cleanly end-to-end
+  const localOk = await api.queryModel({
+    modelKey: 'ollama',
+    prompt: 'Summarize locally',
+    routingPolicy: 'local_only',
+  });
+  assert.equal(localOk.ok, true);
+  assert.equal(localOk.provider, 'ollama');
+  assert.equal(localOk.content, 'Local offline answer');
+  assert.ok(fetchCalls >= 2);
+});
+
+test('CouncilEngine: local_only policy keeps Council synthesis offline and reviewAnswer parses diffs & uncertainties', async () => {
+  const urls = [];
+  globalThis.fetch = async (url, init) => {
+    urls.push(String(url));
+    const body = JSON.parse(init.body);
+    const system = body.messages?.[0]?.content || '';
+    if (system.includes('peer reviewer')) {
+      return jsonResponse({
+        model: body.model,
+        choices: [{
+          message: {
+            content: [
+              '## Revised Answer',
+              'Verified answer with [src/auth.ts:10-20].',
+              '',
+              '## What Reviewer Changed',
+              '- Added explicit token expiry guard check.',
+              '- Tightened error handling path.',
+              '',
+              '## Remaining Uncertainties',
+              '- Live Redis rate-limit behavior was not executed.',
+            ].join('\n'),
+          },
+        }],
+        usage: { prompt_tokens: 20, completion_tokens: 40, total_tokens: 60 },
+      });
+    }
+    return jsonResponse({
+      model: body.model,
+      choices: [{ message: { content: 'Local Council offline synthesis.' } }],
+    });
+  };
+
+  const api = new FastApiManager('groq-key', 'openrouter-key');
+  const engine = new CouncilEngine(api);
+
+  const localTurn = await engine.run({
+    prompt: 'Check auth guard',
+    depthMode: 'fast',
+    routingPolicy: 'local_only',
+    ollamaModel: 'qwen2.5:7b',
+  });
+  assert.equal(localTurn.status, 'completed');
+  assert.equal(localTurn.resolvedProvider, 'ollama');
+  assert.ok(urls.every((u) => u.startsWith('http://127.0.0.1:11434')));
+
+  const review = await engine.reviewAnswer({
+    userPrompt: 'Check auth guard',
+    candidateAnswer: 'Initial candidate answer',
+    routingPolicy: 'local_only',
+    ollamaModel: 'qwen2.5:7b',
+  });
+  assert.equal(review.status, 'completed');
+  assert.match(review.masterAnswer, /Verified answer/);
+  assert.equal(review.reviewerDiff.length, 2);
+  assert.match(review.reviewerDiff[0], /token expiry/);
+  assert.equal(review.uncertainties.length, 1);
+  assert.equal(review.usage?.totalTokens, 60);
+});
+
+test('ProjectIndexService: indexes folder safely, supports Bangla & code search, blocks traversal', () => {
+  const root = tempDir('omnifree-ws-');
+  const outsideFile = path.join(os.tmpdir(), `outside-secret-${Date.now()}.txt`);
+  fs.writeFileSync(outsideFile, 'TOP_SECRET_OUTSIDE', 'utf-8');
+
+  try {
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'node_modules', 'pkg'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, 'src', 'auth.ts'),
+      ['export function verifySession(token: string) {', '  if (!token) return false;', '  return token.startsWith("omni_");', '}'].join('\n'),
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(root, 'notes.md'),
+      '# প্রকল্প নোট\nবাংলায় প্রমাণ ও সোর্স উদ্ধৃতি পরীক্ষা করা হচ্ছে।\nAuth token validation rules.',
+      'utf-8'
+    );
+    fs.writeFileSync(path.join(root, 'node_modules', 'pkg', 'ignored.js'), 'verifySession("ignored");', 'utf-8');
+    fs.writeFileSync(path.join(root, 'binary.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+
+    const indexer = new ProjectIndexService();
+    const summary = indexer.openProject(root);
+    assert.equal(summary.indexedFiles, 2);
+
+    const files = indexer.listFiles();
+    assert.ok(files.some((f) => f.relativePath === 'src/auth.ts'));
+    assert.ok(!files.some((f) => f.relativePath.includes('node_modules')));
+
+    // Path traversal blocked cleanly
+    assert.equal(indexer.resolveSafePath('../outside.txt'), null);
+    assert.equal(indexer.readLines(outsideFile, 1, 5).ok, false);
+
+    // Search returns line-cited snippets
+    const searchRes = indexer.search('verifySession', 4);
+    assert.ok(searchRes.citations.length >= 1);
+    assert.equal(searchRes.citations[0].relativePath, 'src/auth.ts');
+    assert.ok(searchRes.citations[0].startLine >= 1);
+
+    // Bangla search works cleanly
+    const bnRes = indexer.search('প্রকল্প', 4);
+    assert.ok(bnRes.citations.some((c) => c.relativePath === 'notes.md'));
+
+    // Context bundle combines attachments + search hits cleanly
+    const bundle = indexer.buildContextBundle({
+      query: 'verifySession',
+      attachments: ['notes.md'],
+      maxChars: 1500,
+    });
+    assert.ok(bundle.citations.some((c) => c.sourceType === 'attachment' && c.relativePath === 'notes.md'));
+    assert.ok(bundle.promptPrefix.includes('[notes.md:1-'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    if (fs.existsSync(outsideFile)) fs.unlinkSync(outsideFile);
+  }
+});
+
+test('ArtifactStore & extractor: extracts diffs/tables/code and versions edits safely', () => {
+  const md = [
+    '# Refactor Plan',
+    '',
+    '| Module | Status |',
+    '|---|---|',
+    '| Shell | Ready |',
+    '',
+    '```diff',
+    '- oldCall()',
+    '+ safeCall()',
+    '```',
+  ].join('\n');
+
+  const candidates = extractArtifactsFromMarkdown(md, 'Fallback');
+  assert.ok(candidates.some((c) => c.kind === 'markdown' && c.title === 'Refactor Plan'));
+  assert.ok(candidates.some((c) => c.kind === 'diff' && c.content.includes('+ safeCall()')));
+  assert.ok(candidates.some((c) => c.kind === 'table' && c.content.includes('| Shell | Ready |')));
+
+  const dir = tempDir('omnifree-artifacts-');
+  try {
+    const store = new ArtifactStore(dir);
+    assert.throws(() => store.saveArtifact({ sessionId: '../escape', title: 'bad', kind: 'markdown', content: 'x' }));
+
+    const v1 = store.saveArtifact({
+      sessionId: 'session-1',
+      title: 'Patch Spec',
+      kind: 'diff',
+      content: '+ safeCall()',
+      note: 'Initial extract',
+    });
+    assert.equal(v1.versions.length, 1);
+
+    const v2 = store.saveArtifact({
+      id: v1.id,
+      sessionId: 'session-1',
+      title: 'Patch Spec v2',
+      kind: 'diff',
+      content: '+ saferCall()',
+      note: 'User refinement',
+    });
+    assert.equal(v2.versions.length, 2);
+    assert.equal(store.listArtifacts('session-1')[0].content, '+ saferCall()');
+
+    assert.equal(store.deleteArtifact('session-1', v1.id), true);
+    assert.equal(store.listArtifacts('session-1').length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Theme tokens & UI guards: slate WCAG AA palette, Bangla fonts, IME Enter guard, click-to-prefill starters', () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const css = fs.readFileSync(path.join(root, 'src/renderer/src/App.css'), 'utf-8');
+  assert.match(css, /--omni-bg:\s*#0E131B/i);
+  assert.match(css, /--omni-bg:\s*#F6F8FB/i);
+  assert.match(css, /--omni-accent-strong:\s*#1D4ED8/i);
+  assert.match(css, /Noto Sans Bengali/);
+
+  const composer = fs.readFileSync(path.join(root, 'src/renderer/src/components/chat/ModernComposer.tsx'), 'utf-8');
+  assert.match(composer, /isComposing/);
+  assert.match(composer, /if\s*\(ok === false\)/);
+
+  const layout = fs.readFileSync(path.join(root, 'src/renderer/src/components/layout/ModernAppLayout.tsx'), 'utf-8');
+  assert.doesNotMatch(layout, /Llama 3\.3 70B/);
+  assert.match(layout, /setDraftPrompt/);
+});
