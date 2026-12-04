@@ -84,7 +84,7 @@ export class ConsensusOrchestrator {
         onStageChange('failed');
         return { ok: false, stage: 'failed', packet: null, turns, error: err };
       }
-      onLog(`  ✔ ${state.name}: READY (Session & submission capability verified)\n`);
+      onLog(`  [OK] ${state.name}: READY (Session & submission capability verified)\n`);
     }
 
     if (this.aborted) {
@@ -371,7 +371,7 @@ Review the preceding proposals and feedback:
     const finalPacket = validation.packet;
     finalPacket.rawText = candidatePacketText;
 
-    onLog(`✔ Decision Packet validated successfully! Title: "${finalPacket.title}"\n`);
+    onLog(`[OK] Decision Packet validated successfully! Title: "${finalPacket.title}"\n`);
     onLog(`  Decisions: ${finalPacket.decisions.length} | Tasks: ${finalPacket.tasks.length} | Criteria: ${finalPacket.criteria.length}\n`);
 
     // ------------------------------------------------------------------------

@@ -152,7 +152,7 @@ export class ReviewOrchestrator {
           continue;
         }
 
-        onLog(`✔ [Review ${providerId}] Verdict: ${validation.review.verdict} (${validation.review.findings.length} findings)\n`);
+        onLog(`[OK] [Review ${providerId}] Verdict: ${validation.review.verdict} (${validation.review.findings.length} findings)\n`);
         reviews.push(validation.review);
       } catch (err: any) {
         onLog(`[Review Exception] Failed to query ${providerId}: ${err.message}\n`);

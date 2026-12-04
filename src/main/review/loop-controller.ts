@@ -238,7 +238,7 @@ export class LoopController {
     if (consensus.verdict === 'PASS') {
       this.transitionStage('completed');
       this.isRunning = false;
-      options.onLog(`\n🎉 [Loop Complete] Consensus verified all criteria! Execution succeeded.\n`);
+      options.onLog(`\n[Loop Complete] Consensus verified all criteria! Execution succeeded.\n`);
       const report = this.finalizeReport('PASS');
       return { ok: true, stage: 'completed', report };
     }
@@ -246,7 +246,7 @@ export class LoopController {
     if (consensus.verdict === 'BLOCKED') {
       this.transitionStage('blocked');
       this.isRunning = false;
-      options.onLog(`\n⛔ [Loop Blocked] Consensus blocked continuation: ${consensus.rationale}\n`);
+      options.onLog(`\n[Loop Blocked] Consensus blocked continuation: ${consensus.rationale}\n`);
       const report = this.finalizeReport('BLOCKED');
       return { ok: false, stage: 'blocked', error: consensus.rationale, report };
     }
@@ -255,7 +255,7 @@ export class LoopController {
     if (iter >= this.maxIterations) {
       this.transitionStage('revision_limit_reached');
       this.isRunning = false;
-      options.onLog(`\n🛑 [Revision Limit Reached] Reached maximum allowed correction limit (${this.maxIterations}). Stopping loop.\n`);
+      options.onLog(`\n[Revision Limit Reached] Reached maximum allowed correction limit (${this.maxIterations}). Stopping loop.\n`);
       const report = this.finalizeReport('REVISION_LIMIT_REACHED');
       return { ok: false, stage: 'revision_limit_reached', error: 'Maximum correction limit reached.', report };
     }
@@ -284,7 +284,7 @@ export class LoopController {
 
     this.transitionStage('awaiting_correction_approval');
     options.onLog(`----------------------------------------------------------------------\n`);
-    options.onLog(`⚠️ [User Approval Required] Correction Iteration ${nextIteration}/${this.maxIterations} proposed.\n`);
+    options.onLog(`[User Approval Required] Correction Iteration ${nextIteration}/${this.maxIterations} proposed.\n`);
     options.onLog(`Target Files: ${proposal.proposedPacket.tasks.flatMap((t) => t.files).join(', ')}\n`);
     options.onLog(`Explanation: ${proposal.explanation}\n`);
     options.onLog(`Click "Approve & Execute Correction" in Mission Control to proceed.\n`);
@@ -319,7 +319,7 @@ export class LoopController {
     this.currentPacket = packet;
     this.isRunning = true;
 
-    options.onLog(`✔ [Correction Approved] User authorized Iteration ${this.activeProposal.iteration}.\n`);
+    options.onLog(`[Correction Approved] User authorized Iteration ${this.activeProposal.iteration}.\n`);
     options.onLog(`[Security Fingerprint] SHA-256: ${packet.approvalSignature}\n`);
 
     this.transitionStage('correction_ready');
@@ -335,7 +335,7 @@ export class LoopController {
     this.transitionStage('cancelled');
     this.isRunning = false;
     if (this.activeOptions) {
-      this.activeOptions.onLog(`✖ [Correction Rejected] User declined correction proposal. Loop halted.\n`);
+      this.activeOptions.onLog(`[Correction Rejected] User declined correction proposal. Loop halted.\n`);
       const report = this.finalizeReport('CANCELLED');
       return { ok: true, stage: 'cancelled', report };
     }
@@ -434,7 +434,7 @@ export class LoopController {
     if (consensus.verdict === 'PASS') {
       this.transitionStage('completed');
       this.isRunning = false;
-      options.onLog(`\n🎉 [Consensus PASS] ChatGPT and AI reviewers verified all criteria! Execution succeeded.\n`);
+      options.onLog(`\n[Consensus PASS] ChatGPT and AI reviewers verified all criteria! Execution succeeded.\n`);
       const report = this.finalizeReport('PASS');
       return { ok: true, stage: 'completed', consensus, report };
     }
@@ -442,7 +442,7 @@ export class LoopController {
     if (consensus.verdict === 'BLOCKED') {
       this.transitionStage('blocked');
       this.isRunning = false;
-      options.onLog(`\n⛔ [Consensus BLOCKED] Review blocked continuation: ${consensus.rationale}\n`);
+      options.onLog(`\n[Consensus BLOCKED] Review blocked continuation: ${consensus.rationale}\n`);
       const report = this.finalizeReport('BLOCKED');
       return { ok: false, stage: 'blocked', consensus, error: consensus.rationale, report };
     }
@@ -451,7 +451,7 @@ export class LoopController {
     if (iter >= this.maxIterations) {
       this.transitionStage('revision_limit_reached');
       this.isRunning = false;
-      options.onLog(`\n🛑 [Revision Limit Reached] Reached maximum correction limit (${this.maxIterations}). Stopping loop.\n`);
+      options.onLog(`\n[Revision Limit Reached] Reached maximum correction limit (${this.maxIterations}). Stopping loop.\n`);
       const report = this.finalizeReport('REVISION_LIMIT_REACHED');
       return { ok: false, stage: 'revision_limit_reached', consensus, error: 'Maximum correction limit reached.', report };
     }

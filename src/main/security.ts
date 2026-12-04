@@ -2,45 +2,25 @@ import { BrowserWindow, shell } from 'electron';
 import path from 'path';
 import fs from 'fs';
 
-// Allowed origins for external links opened by the user
-const ALLOWED_EXTERNAL_HOSTS = new Set([
-  'antigravity.google',
-  'github.com',
-  'chatgpt.com',
-  'gemini.google.com',
-  'chat.deepseek.com',
-  'claude.ai',
-]);
-
-/**
- * Configures strict webContents security policies:
- * - Denies all unapproved popups and new windows.
- * - Restricts navigation to trusted local renderer URLs.
- * - Safely routes external doc clicks to default browser.
- */
-export function setupWindowSecurity(win: BrowserWindow, isDev: boolean): void {
-  win.webContents.setWindowOpenHandler((details) => {
+/** Keep privileged renderer navigation on its entry page. */
+export function setupWindowSecurity(win: BrowserWindow, rendererUrl: string): void {
+  win.webContents.setWindowOpenHandler(({ url }) => {
     try {
-      const url = new URL(details.url);
-      if (ALLOWED_EXTERNAL_HOSTS.has(url.hostname)) {
-        shell.openExternal(details.url).catch(() => {});
+      const destination = new URL(url);
+      if (['https:', 'http:', 'mailto:'].includes(destination.protocol)) {
+        shell.openExternal(destination.href).catch(() => {});
       }
     } catch {
-      // Invalid URL rejected
+      // Invalid URL.
     }
     return { action: 'deny' };
   });
 
   win.webContents.on('will-navigate', (event, navigationUrl) => {
-    const isLocalRenderer = isDev
-      ? navigationUrl.startsWith('http://localhost:5173')
-      : navigationUrl.startsWith('file://');
-
-    if (!isLocalRenderer) {
-      event.preventDefault();
-      console.warn(`[Security] Blocked unauthorized renderer navigation to: ${navigationUrl}`);
-    }
+    if (navigationUrl !== rendererUrl) event.preventDefault();
   });
+  win.webContents.on('will-redirect', (event) => event.preventDefault());
+  win.webContents.on('will-attach-webview', (event) => event.preventDefault());
 }
 
 /**
