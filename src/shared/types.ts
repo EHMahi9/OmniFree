@@ -50,6 +50,7 @@ export interface OllamaModelInfo {
 export interface OllamaStatus {
   ok: boolean;
   baseUrl: string;
+  isRemote?: boolean;
   models: OllamaModelInfo[];
   error?: string;
 }
@@ -462,6 +463,7 @@ export interface OmniQueryParams {
   prompt: string;
   routingPolicy?: RoutingPolicy;
   attachments?: string[];
+  includeProjectSearch?: boolean;
   workspacePath?: string;
   reviewAnswerText?: string;
   reviewOfTurnId?: string;
@@ -581,6 +583,11 @@ export interface IElectronAPI {
   workspaceListFiles?: (filter?: string) => Promise<WorkspaceTreeEntry[]>;
   workspaceSelectAttachments?: () => Promise<string[]>;
   workspaceSearch?: (query: string, limit?: number) => Promise<WorkspaceSearchResult>;
+  workspacePreviewContext?: (params: {
+    query: string;
+    attachments?: string[];
+    includeProjectSearch?: boolean;
+  }) => Promise<WorkspaceSearchResult & { excludedPaths?: string[] }>;
   workspaceReadFileSnippet?: (
     relativePath: string,
     startLine?: number,

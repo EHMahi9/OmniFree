@@ -80,6 +80,7 @@ const api: IElectronAPI = {
   workspaceListFiles: (filter?: string) => ipcRenderer.invoke('workspace:list-files', filter),
   workspaceSelectAttachments: () => ipcRenderer.invoke('workspace:select-attachments'),
   workspaceSearch: (query: string, limit?: number) => ipcRenderer.invoke('workspace:search', { query, limit }),
+  workspacePreviewContext: (params) => ipcRenderer.invoke('workspace:preview-context', params),
   workspaceReadFileSnippet: (relativePath: string, startLine?: number, endLine?: number) =>
     ipcRenderer.invoke('workspace:read-snippet', { relativePath, startLine, endLine }),
   artifactList: (sessionId: string) => ipcRenderer.invoke('artifact:list', sessionId),

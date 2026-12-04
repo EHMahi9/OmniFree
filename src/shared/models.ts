@@ -221,6 +221,29 @@ export function isOllamaEngine(value?: string | null): boolean {
   return typeof value === 'string' && (value === 'ollama' || value.startsWith('ollama:'));
 }
 
+export function isLoopbackHostname(hostname: string): boolean {
+  const bare = hostname.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  if (!bare) return false;
+  if (bare === 'localhost' || bare.endsWith('.localhost') || bare === '::1' || bare === '::ffff:127.0.0.1') {
+    return true;
+  }
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (!m) return false;
+  return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
+}
+
+export function isLoopbackOllamaUrl(raw?: string | null): boolean {
+  const candidate = (typeof raw === 'string' ? raw.trim() : '') || 'http://127.0.0.1:11434';
+  const withScheme = /^[a-zA-Z]+:\/\//.test(candidate) ? candidate : `http://${candidate}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function extractOllamaModelTag(value?: string | null): string | undefined {
   if (typeof value !== 'string') return undefined;
   if (value.startsWith('ollama:')) {

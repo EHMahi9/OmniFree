@@ -51,6 +51,7 @@ export interface RequestOptions {
   timeoutMs?: number;
   retries?: number;
   provider?: ModelProvider;
+  rejectRedirects?: boolean;
 }
 
 export interface JsonResponse<T> {
@@ -217,7 +218,20 @@ export async function fetchWithRetry(options: RequestOptions): Promise<RawRespon
         headers: options.headers,
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
         signal: timeout.controller.signal,
+        ...(options.rejectRedirects ? { redirect: 'manual' as const } : {}),
       });
+
+      if (
+        options.rejectRedirects &&
+        (response.redirected ||
+          response.type === 'opaqueredirect' ||
+          (response.status >= 300 && response.status < 400))
+      ) {
+        throw new ApiError('BAD_REQUEST', 'HTTP redirects are rejected under Local only security policy.', {
+          status: response.status,
+          provider: options.provider,
+        });
+      }
 
       if (!response.ok) {
         const message = await errorMessageFrom(response);

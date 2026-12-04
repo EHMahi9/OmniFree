@@ -1,3 +1,4 @@
+import { isLoopbackHostname } from '../../shared/models';
 import type { OllamaModelInfo, OllamaStatus } from '../../shared/types';
 import {
   ApiError,
@@ -14,6 +15,7 @@ export interface OllamaCompletionOptions {
   temperature?: number;
   maxTokens?: number;
   baseUrl?: string;
+  requireLoopback?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
   onDelta?: (delta: string, accumulated: string) => void;
@@ -39,7 +41,7 @@ const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
  * Validates and normalizes a local/custom Ollama base URL.
  * Defaults cleanly to http://127.0.0.1:11434 when unset.
  */
-export function normalizeOllamaBaseUrl(raw?: string): string {
+export function normalizeOllamaBaseUrl(raw?: string, requireLoopback = false): { url: string; isRemote: boolean } {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
   const candidate = trimmed || process.env.OLLAMA_HOST || DEFAULT_OLLAMA_BASE_URL;
   const withScheme = /^[a-zA-Z]+:\/\//.test(candidate) ? candidate : `http://${candidate}`;
@@ -52,7 +54,15 @@ export function normalizeOllamaBaseUrl(raw?: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new ApiError('BAD_REQUEST', 'Ollama base URL must use http or https.', { provider: 'ollama' });
   }
-  return parsed.toString().replace(/\/+$/, '');
+  const loopback = isLoopbackHostname(parsed.hostname);
+  if (requireLoopback && !loopback) {
+    throw new ApiError(
+      'BAD_REQUEST',
+      `Local only mode blocks remote Ollama host "${parsed.hostname}". Configure a loopback host (127.0.0.1, localhost, or ::1) or switch route to Free cloud / Paid cloud.`,
+      { provider: 'ollama' }
+    );
+  }
+  return { url: parsed.toString().replace(/\/+$/, ''), isRemote: !loopback };
 }
 
 /**
@@ -60,30 +70,43 @@ export function normalizeOllamaBaseUrl(raw?: string): string {
  */
 export class OllamaProvider {
   private baseUrl: string;
+  private remoteHost: boolean;
 
   constructor(baseUrl?: string) {
-    this.baseUrl = normalizeOllamaBaseUrl(baseUrl);
+    const normalized = normalizeOllamaBaseUrl(baseUrl, false);
+    this.baseUrl = normalized.url;
+    this.remoteHost = normalized.isRemote;
   }
 
   public getBaseUrl(): string {
     return this.baseUrl;
   }
 
-  public setBaseUrl(baseUrl?: string): void {
-    this.baseUrl = normalizeOllamaBaseUrl(baseUrl);
+  public isRemote(): boolean {
+    return this.remoteHost;
   }
 
-  /** Probes Ollama for installed local models without throwing caller errors. */
-  public async checkStatus(baseUrl?: string): Promise<OllamaStatus> {
+  public setBaseUrl(baseUrl?: string): void {
+    const normalized = normalizeOllamaBaseUrl(baseUrl, false);
+    this.baseUrl = normalized.url;
+    this.remoteHost = normalized.isRemote;
+  }
+
+  /** Probes Ollama for installed models without throwing caller errors. */
+  public async checkStatus(baseUrl?: string, requireLoopback = false): Promise<OllamaStatus> {
     let target = this.baseUrl;
+    let isRemote = this.remoteHost;
     try {
-      target = baseUrl ? normalizeOllamaBaseUrl(baseUrl) : this.baseUrl;
+      const normalized = normalizeOllamaBaseUrl(baseUrl || this.baseUrl, requireLoopback);
+      target = normalized.url;
+      isRemote = normalized.isRemote;
       const { data } = await fetchJson<any>({
         url: `${target}/api/tags`,
         method: 'GET',
         timeoutMs: 3500,
         retries: 0,
         provider: 'ollama',
+        rejectRedirects: requireLoopback || !isRemote,
       });
 
       const models: OllamaModelInfo[] = Array.isArray(data?.models)
@@ -99,26 +122,28 @@ export class OllamaProvider {
             .filter((m: OllamaModelInfo) => Boolean(m.id))
         : [];
 
-      return { ok: true, baseUrl: target, models };
+      return { ok: true, baseUrl: target, isRemote, models };
     } catch (err: any) {
       return {
         ok: false,
         baseUrl: target,
+        isRemote,
         models: [],
         error: err?.message || `Ollama not reachable at ${target}.`,
       };
     }
   }
 
-  /** Lists installed Ollama models or throws an ApiError if unreachable. */
-  public async listModels(baseUrl?: string): Promise<OllamaModelInfo[]> {
-    const target = baseUrl ? normalizeOllamaBaseUrl(baseUrl) : this.baseUrl;
+  /** Lists installed Ollama models or throws an ApiError if unreachable or blocked by Local only. */
+  public async listModels(baseUrl?: string, requireLoopback = false): Promise<OllamaModelInfo[]> {
+    const { url: target, isRemote } = normalizeOllamaBaseUrl(baseUrl || this.baseUrl, requireLoopback);
     const { data } = await fetchJson<any>({
       url: `${target}/api/tags`,
       method: 'GET',
       timeoutMs: 4000,
       retries: 0,
       provider: 'ollama',
+      rejectRedirects: requireLoopback || !isRemote,
     });
 
     return Array.isArray(data?.models)
@@ -135,11 +160,14 @@ export class OllamaProvider {
       : [];
   }
 
-  /** Executes a chat completion against Ollama's local OpenAI-compatible endpoint. */
+  /** Executes a chat completion against Ollama's OpenAI-compatible endpoint. */
   public async complete(options: OllamaCompletionOptions): Promise<OllamaCompletionResult> {
     let target: string;
+    let isRemote = false;
     try {
-      target = options.baseUrl ? normalizeOllamaBaseUrl(options.baseUrl) : this.baseUrl;
+      const normalized = normalizeOllamaBaseUrl(options.baseUrl || this.baseUrl, Boolean(options.requireLoopback));
+      target = normalized.url;
+      isRemote = normalized.isRemote;
     } catch (err: any) {
       return {
         ok: false,
@@ -176,6 +204,7 @@ export class OllamaProvider {
       timeoutMs: options.timeoutMs ?? 120_000,
       retries: 0,
       provider: 'ollama',
+      rejectRedirects: Boolean(options.requireLoopback) || !isRemote,
     };
 
     try {
