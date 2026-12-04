@@ -1,0 +1,454 @@
+import {
+  MODEL_CATALOG,
+  MODEL_KEYS,
+  extractOllamaModelTag,
+  getFallbackChain,
+  getModel,
+  isOllamaEngine,
+  isPolicyAllowed,
+  resolveModelKey,
+  type LegacyEngineAlias,
+  type ModelDefinition,
+  type ModelKey,
+  type ModelProvider,
+  type RoutingPolicy,
+} from '../../shared/models';
+import type { OllamaStatus } from '../../shared/types';
+import { GroqProvider } from './groq-provider';
+import { OpenRouterProvider } from './openrouter-provider';
+import { OllamaProvider } from './ollama-provider';
+import type { ApiErrorCode, ChatMessage } from './http-client';
+
+export interface ModelQueryOptions {
+  modelKey?: ModelKey | LegacyEngineAlias | string;
+  /** Backwards-compatible alias for modelKey. */
+  modelId?: string;
+  prompt?: string;
+  messages?: ChatMessage[];
+  systemPrompt?: string;
+  temperature?: number;
+  maxTokens?: number;
+  routingPolicy?: RoutingPolicy;
+  groqKey?: string;
+  openrouterKey?: string;
+  ollamaBaseUrl?: string;
+  ollamaModel?: string;
+  signal?: AbortSignal;
+  onDelta?: (delta: string, accumulated: string) => void;
+}
+
+export interface ModelQueryResult {
+  ok: boolean;
+  content: string;
+  modelKey: ModelKey | string;
+  modelId: string;
+  provider: ModelProvider;
+  name: string;
+  latencyMs: number;
+  usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+  error?: string;
+  code?: ApiErrorCode;
+  usedFallback?: boolean;
+  warnings?: string[];
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  provider: ModelProvider;
+  models: string[];
+  error?: string;
+  code?: ApiErrorCode;
+}
+
+export interface ModelAvailability {
+  key: string;
+  name: string;
+  provider: ModelProvider;
+  modelId: string;
+  tier: ModelDefinition['tier'];
+  available: boolean | null;
+  reason?: string;
+}
+
+export class FastApiManager {
+  private groq: GroqProvider;
+  private openrouter: OpenRouterProvider;
+  private ollama: OllamaProvider;
+
+  constructor(groqKey?: string, openrouterKey?: string, ollamaBaseUrl?: string) {
+    this.groq = new GroqProvider(groqKey);
+    this.openrouter = new OpenRouterProvider(openrouterKey);
+    this.ollama = new OllamaProvider(ollamaBaseUrl);
+  }
+
+  public updateKeys(groqKey?: string, openrouterKey?: string, ollamaBaseUrl?: string): void {
+    if (groqKey !== undefined) this.groq.setApiKey(groqKey);
+    if (openrouterKey !== undefined) this.openrouter.setApiKey(openrouterKey);
+    if (ollamaBaseUrl !== undefined) {
+      try {
+        this.ollama.setBaseUrl(ollamaBaseUrl);
+      } catch {}
+    }
+  }
+
+  public async checkOllamaStatus(baseUrl?: string): Promise<OllamaStatus> {
+    return this.ollama.checkStatus(baseUrl);
+  }
+
+  public async testProvider(provider: ModelProvider, apiKey?: string, baseUrl?: string): Promise<ProviderTestResult> {
+    if (provider === 'ollama') {
+      const status = await this.ollama.checkStatus(baseUrl);
+      return {
+        ok: status.ok,
+        provider: 'ollama',
+        models: status.models.map((m) => m.id),
+        error: status.error,
+        code: status.ok ? undefined : 'NETWORK',
+      };
+    }
+
+    const client = provider === 'groq' ? this.groq : this.openrouter;
+    const scopedKey = apiKey !== undefined && apiKey.trim().length > 0 ? apiKey.trim() : undefined;
+
+    try {
+      const models = await client.listModels(scopedKey);
+      return {
+        ok: true,
+        provider,
+        models: models.map((m) => m.id),
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        provider,
+        models: [],
+        error: err?.message || 'Connection test failed.',
+        code: err?.code || 'UNKNOWN',
+      };
+    }
+  }
+
+  public async getModelAvailability(keys?: {
+    groqKey?: string;
+    openrouterKey?: string;
+    ollamaBaseUrl?: string;
+  }): Promise<ModelAvailability[]> {
+    const [groqTest, openrouterTest, ollamaStatus] = await Promise.all([
+      this.testProvider('groq', keys?.groqKey),
+      this.testProvider('openrouter', keys?.openrouterKey),
+      this.ollama.checkStatus(keys?.ollamaBaseUrl),
+    ]);
+
+    const availableIds = new Map<Exclude<ModelProvider, 'ollama'>, Set<string>>();
+    if (groqTest.ok) availableIds.set('groq', new Set(groqTest.models));
+    if (openrouterTest.ok) availableIds.set('openrouter', new Set(openrouterTest.models));
+
+    const cloudRows: ModelAvailability[] = MODEL_KEYS.map((key) => {
+      const model = MODEL_CATALOG[key];
+      const ids = availableIds.get(model.provider);
+      if (!ids) {
+        return {
+          key,
+          name: model.name,
+          provider: model.provider,
+          modelId: model.modelId,
+          tier: model.tier,
+          available: null,
+          reason: model.provider === 'groq' ? groqTest.error : openrouterTest.error,
+        };
+      }
+      return {
+        key,
+        name: model.name,
+        provider: model.provider,
+        modelId: model.modelId,
+        tier: model.tier,
+        available: ids.has(model.modelId),
+        reason: ids.has(model.modelId) ? undefined : `Model ID ${model.modelId} was not returned by the provider.`,
+      };
+    });
+
+    const localRows: ModelAvailability[] = ollamaStatus.models.map((item) => ({
+      key: `ollama:${item.id}`,
+      name: `${item.name} (Ollama Local)`,
+      provider: 'ollama',
+      modelId: item.id,
+      tier: 'free',
+      available: true,
+    }));
+
+    return [...localRows, ...cloudRows];
+  }
+
+  public async queryModel(options: ModelQueryOptions): Promise<ModelQueryResult> {
+    const requested = options.modelKey || options.modelId || '';
+    const messages = this.buildMessages(options);
+
+    if (isOllamaEngine(requested)) {
+      if (messages.length === 0) {
+        return {
+          ok: false,
+          content: '',
+          modelKey: requested,
+          modelId: extractOllamaModelTag(requested) || options.ollamaModel || 'ollama',
+          provider: 'ollama',
+          name: 'Ollama Local',
+          latencyMs: 0,
+          error: 'Empty prompt.',
+          code: 'BAD_REQUEST',
+        };
+      }
+
+      let modelTag = extractOllamaModelTag(requested) || options.ollamaModel?.trim();
+      if (!modelTag) {
+        const status = await this.ollama.checkStatus(options.ollamaBaseUrl);
+        if (!status.ok) {
+          return {
+            ok: false,
+            content: '',
+            modelKey: requested,
+            modelId: 'ollama',
+            provider: 'ollama',
+            name: 'Ollama Local',
+            latencyMs: 0,
+            error: status.error || `Ollama is not running at ${status.baseUrl}. Start Ollama or switch to a cloud route.`,
+            code: 'NETWORK',
+          };
+        }
+        modelTag = status.models[0]?.id;
+        if (!modelTag) {
+          return {
+            ok: false,
+            content: '',
+            modelKey: requested,
+            modelId: 'ollama',
+            provider: 'ollama',
+            name: 'Ollama Local',
+            latencyMs: 0,
+            error: 'Ollama is running, but no local models are pulled yet (e.g. `ollama pull qwen2.5-coder:7b`).',
+            code: 'MODEL_UNAVAILABLE',
+          };
+        }
+      }
+
+      const localResult = await this.ollama.complete({
+        model: modelTag,
+        messages,
+        temperature: options.temperature ?? 0.4,
+        maxTokens: options.maxTokens ?? 4096,
+        baseUrl: options.ollamaBaseUrl,
+        signal: options.signal,
+        onDelta: options.onDelta,
+      });
+
+      if (options.signal?.aborted || localResult.code === 'ABORTED') {
+        return {
+          ok: false,
+          content: '',
+          modelKey: `ollama:${modelTag}`,
+          modelId: modelTag,
+          provider: 'ollama',
+          name: `${modelTag} (Ollama Local)`,
+          latencyMs: localResult.latencyMs,
+          error: 'Request aborted by user.',
+          code: 'ABORTED',
+        };
+      }
+
+      if (localResult.ok && localResult.content?.trim()) {
+        return {
+          ok: true,
+          content: localResult.content,
+          modelKey: `ollama:${modelTag}`,
+          modelId: localResult.model || modelTag,
+          provider: 'ollama',
+          name: `${modelTag} (Ollama Local)`,
+          latencyMs: localResult.latencyMs,
+          usage: localResult.usage,
+          usedFallback: false,
+          warnings: [],
+        };
+      }
+
+      return {
+        ok: false,
+        content: '',
+        modelKey: `ollama:${modelTag}`,
+        modelId: modelTag,
+        provider: 'ollama',
+        name: `${modelTag} (Ollama Local)`,
+        latencyMs: localResult.latencyMs,
+        error: localResult.error || (localResult.ok ? 'Local model returned an empty answer.' : 'Ollama request failed.'),
+        code: localResult.code || 'NETWORK',
+      };
+    }
+
+    const resolved = resolveModelKey(requested);
+    if (!resolved) {
+      return {
+        ok: false,
+        content: '',
+        modelKey: 'gpt-oss-120b',
+        modelId: requested,
+        provider: 'groq',
+        name: requested || 'Unknown model',
+        latencyMs: 0,
+        error: `Unknown model "${requested}". Use a model from the registry or Settings -> Model Setup.`,
+        code: 'BAD_REQUEST',
+      };
+    }
+
+    const primaryModel = getModel(resolved);
+    if (options.routingPolicy && !isPolicyAllowed(options.routingPolicy, primaryModel.provider, primaryModel.tier)) {
+      const policyLabel = options.routingPolicy === 'local_only' ? 'Local only' : 'Free cloud allowed';
+      return {
+        ok: false,
+        content: '',
+        modelKey: resolved,
+        modelId: primaryModel.modelId,
+        provider: primaryModel.provider,
+        name: primaryModel.name,
+        latencyMs: 0,
+        error: `${primaryModel.name} is blocked by the "${policyLabel}" routing policy. Select a matching model or change the route policy.`,
+        code: 'BAD_REQUEST',
+      };
+    }
+
+    if (messages.length === 0) {
+      return {
+        ok: false,
+        content: '',
+        modelKey: resolved,
+        modelId: primaryModel.modelId,
+        provider: primaryModel.provider,
+        name: primaryModel.name,
+        latencyMs: 0,
+        error: 'Empty prompt.',
+        code: 'BAD_REQUEST',
+      };
+    }
+
+    const chain = [resolved, ...getFallbackChain(resolved)].filter((candidateKey) => {
+      if (!options.routingPolicy) return true;
+      const candidate = getModel(candidateKey);
+      return isPolicyAllowed(options.routingPolicy, candidate.provider, candidate.tier);
+    });
+    const warnings: string[] = [];
+    let lastError = 'Model request failed.';
+    let lastCode: ApiErrorCode = 'UNKNOWN';
+    let primaryError: string | undefined;
+    let primaryCode: ApiErrorCode | undefined;
+
+    for (let index = 0; index < chain.length; index += 1) {
+      if (options.signal?.aborted) {
+        lastError = 'Request aborted by user.';
+        lastCode = 'ABORTED';
+        break;
+      }
+
+      const key = chain[index];
+      const model = getModel(key);
+      const client = model.provider === 'groq' ? this.groq : this.openrouter;
+      const apiKey = model.provider === 'groq' ? options.groqKey : options.openrouterKey;
+
+      if (!client.hasKey() && !(apiKey && apiKey.trim().length > 0)) {
+        const message = `${model.provider === 'groq' ? 'Groq' : 'OpenRouter'} API key is not configured. Add a free key in Settings → Model APIs.`;
+        warnings.push(`${model.name}: ${model.provider === 'groq' ? 'Groq' : 'OpenRouter'} API key not configured.`);
+        lastError = message;
+        lastCode = 'AUTH';
+        if (index === 0) {
+          primaryError = message;
+          primaryCode = 'AUTH';
+        }
+        continue;
+      }
+
+      const result = await client.complete({
+        model: model.modelId,
+        messages,
+        temperature: options.temperature ?? model.temperature,
+        maxTokens: options.maxTokens ?? model.maxTokens,
+        apiKey,
+        signal: options.signal,
+        onDelta: index === 0 ? options.onDelta : undefined,
+      });
+
+      if (result.ok && result.content?.trim() && !options.signal?.aborted) {
+        return {
+          ok: true,
+          content: result.content || '',
+          modelKey: key,
+          modelId: result.model || model.modelId,
+          provider: model.provider,
+          name: model.name,
+          latencyMs: result.latencyMs,
+          usage: result.usage,
+          usedFallback: index > 0,
+          warnings,
+        };
+      }
+
+      if (options.signal?.aborted || result.code === 'ABORTED') {
+        lastError = 'Request aborted by user.';
+        lastCode = 'ABORTED';
+        primaryError = lastError;
+        primaryCode = lastCode;
+        break;
+      }
+
+      lastError = result.error || (result.ok ? 'Model returned an empty answer.' : 'Model request failed.');
+      warnings.push(`${model.name}: ${lastError}`);
+      lastCode = result.code || 'UNKNOWN';
+      if (index === 0) {
+        primaryError = lastError;
+        primaryCode = lastCode;
+      }
+    }
+
+    if (lastCode === 'ABORTED' || options.signal?.aborted) {
+      return {
+        ok: false,
+        content: '',
+        modelKey: resolved,
+        modelId: getModel(resolved).modelId,
+        provider: getModel(resolved).provider,
+        name: getModel(resolved).name,
+        latencyMs: 0,
+        error: 'Request aborted by user.',
+        code: 'ABORTED',
+        warnings,
+      };
+    }
+
+    // A fallback onto another provider must not replace a clear primary-provider
+    // problem (especially a missing/invalid key) with "key not configured" for a
+    // provider the user never selected. Warnings retain the full fallback trail.
+    const reportPrimary = Boolean(primaryError) && (primaryCode === 'AUTH' || lastCode === 'AUTH');
+
+    return {
+      ok: false,
+      content: '',
+      modelKey: resolved,
+      modelId: getModel(resolved).modelId,
+      provider: getModel(resolved).provider,
+      name: getModel(resolved).name,
+      latencyMs: 0,
+      error: reportPrimary && primaryError ? primaryError : lastError,
+      code: reportPrimary && primaryCode ? primaryCode : lastCode,
+      warnings,
+    };
+  }
+
+  private buildMessages(options: ModelQueryOptions): ChatMessage[] {
+    const messages: ChatMessage[] = [];
+    if (options.systemPrompt) {
+      messages.push({ role: 'system', content: options.systemPrompt });
+    }
+    if (options.messages && options.messages.length > 0) {
+      messages.push(...options.messages);
+    } else if (options.prompt && options.prompt.trim().length > 0) {
+      messages.push({ role: 'user', content: options.prompt.trim() });
+    }
+    return messages;
+  }
+}

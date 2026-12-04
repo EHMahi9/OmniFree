@@ -1,0 +1,431 @@
+import type { ModelProvider } from '../../shared/models';
+
+export type ApiErrorCode =
+  | 'AUTH'
+  | 'RATE_LIMIT'
+  | 'MODEL_UNAVAILABLE'
+  | 'TIMEOUT'
+  | 'NETWORK'
+  | 'BAD_REQUEST'
+  | 'ABORTED'
+  | 'UNKNOWN';
+
+export class ApiError extends Error {
+  public readonly code: ApiErrorCode;
+  public readonly status?: number;
+  public retryAfterMs?: number;
+  public readonly retryable: boolean;
+  public readonly provider?: ModelProvider;
+
+  constructor(
+    code: ApiErrorCode,
+    message: string,
+    options: {
+      status?: number;
+      retryAfterMs?: number;
+      retryable?: boolean;
+      provider?: ModelProvider;
+    } = {}
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+    this.status = options.status;
+    this.retryAfterMs = options.retryAfterMs;
+    this.retryable = options.retryable ?? false;
+    this.provider = options.provider;
+  }
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface RequestOptions {
+  url: string;
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: unknown;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  retries?: number;
+  provider?: ModelProvider;
+}
+
+export interface JsonResponse<T> {
+  data: T;
+  latencyMs: number;
+  requestId: string;
+}
+
+export interface StreamResponse {
+  content: string;
+  model?: string;
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+  latencyMs: number;
+  requestId: string;
+}
+
+export interface StreamOptions extends RequestOptions {
+  onDelta?: (delta: string, accumulated: string) => void;
+}
+
+let requestCounter = 0;
+function nextRequestId(): string {
+  requestCounter += 1;
+  return `req-${Date.now().toString(36)}-${requestCounter}`;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError('ABORTED', 'Request aborted by user.', { provider: undefined }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort(): void {
+      clearTimeout(timer);
+      reject(new ApiError('ABORTED', 'Request aborted by user.'));
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+interface TimeoutHandle {
+  controller: AbortController;
+  cleanup: () => void;
+  timedOut: () => boolean;
+}
+
+function createTimeoutHandle(timeoutMs: number, externalSignal?: AbortSignal): TimeoutHandle {
+  const controller = new AbortController();
+  let didTimeOut = false;
+
+  const onExternalAbort = (): void => controller.abort();
+  if (externalSignal?.aborted) {
+    controller.abort();
+  } else if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    didTimeOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+    timedOut: () => didTimeOut,
+  };
+}
+
+function retryDelayMs(response: Response | undefined, attempt: number): number {
+  const header = response?.headers.get('retry-after');
+  if (header) {
+    const seconds = Number(header);
+    if (Number.isFinite(seconds)) {
+      return Math.max(0, Math.min(30_000, seconds * 1000));
+    }
+    const date = Date.parse(header);
+    if (!Number.isNaN(date)) {
+      return Math.max(0, Math.min(30_000, date - Date.now()));
+    }
+  }
+  return Math.min(8000, 400 * Math.pow(2, attempt)) + Math.floor(Math.random() * 250);
+}
+
+async function errorMessageFrom(response: Response): Promise<string> {
+  try {
+    const text = await response.text();
+    try {
+      const parsed = JSON.parse(text);
+      return parsed?.error?.message || parsed?.message || text || `HTTP ${response.status}`;
+    } catch {
+      return text || `HTTP ${response.status}`;
+    }
+  } catch {
+    return `HTTP ${response.status}`;
+  }
+}
+
+function errorFromStatus(status: number, message: string, provider?: ModelProvider): ApiError {
+  if (status === 401 || status === 403) {
+    return new ApiError('AUTH', `Authentication failed: ${message}`, { status, provider });
+  }
+  if (status === 404) {
+    return new ApiError('MODEL_UNAVAILABLE', `Model unavailable: ${message}`, { status, provider });
+  }
+  if (status === 429) {
+    return new ApiError('RATE_LIMIT', `Rate limited: ${message}`, {
+      status,
+      retryable: true,
+      provider,
+    });
+  }
+  if (status === 400 || status === 422) {
+    return new ApiError('BAD_REQUEST', `Bad request: ${message}`, { status, provider });
+  }
+  if (status === 408 || status >= 500) {
+    return new ApiError(status === 408 ? 'TIMEOUT' : 'UNKNOWN', `Provider error (${status}): ${message}`, {
+      status,
+      retryable: true,
+      provider,
+    });
+  }
+  return new ApiError('UNKNOWN', `HTTP ${status}: ${message}`, { status, provider });
+}
+
+interface RawResponse {
+  response: Response;
+  latencyMs: number;
+  requestId: string;
+  timeout: TimeoutHandle;
+  timeoutMs: number;
+}
+
+/** Performs a request with timeout, abort support and bounded retries. */
+export async function fetchWithRetry(options: RequestOptions): Promise<RawResponse> {
+  const requestId = nextRequestId();
+  const timeoutMs = options.timeoutMs ?? 90_000;
+  const retries = options.retries ?? 2;
+  const started = Date.now();
+  let lastError: ApiError | null = null;
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (options.signal?.aborted) {
+      throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+    }
+
+    const timeout = createTimeoutHandle(timeoutMs, options.signal);
+    let response: Response | undefined;
+
+    try {
+      response = await fetch(options.url, {
+        method: options.method ?? 'GET',
+        headers: options.headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        signal: timeout.controller.signal,
+      });
+
+      if (!response.ok) {
+        const message = await errorMessageFrom(response);
+        if (timeout.controller.signal.aborted) {
+          throw new ApiError(
+            options.signal?.aborted ? 'ABORTED' : 'TIMEOUT',
+            options.signal?.aborted ? 'Request aborted by user.' : `Request timed out after ${timeoutMs} ms.`,
+            { provider: options.provider },
+          );
+        }
+        const error = errorFromStatus(response.status, message, options.provider);
+        if (error.code === 'RATE_LIMIT') {
+          error.retryAfterMs = retryDelayMs(response, attempt);
+        }
+        lastError = error;
+
+        if (!error.retryable || attempt === retries) {
+          throw error;
+        }
+        timeout.cleanup();
+        await sleep(error.retryAfterMs ?? retryDelayMs(response, attempt), options.signal);
+        continue;
+      }
+
+      // Keep the timeout and abort signal active until the caller finishes reading the body.
+      return { response, latencyMs: Date.now() - started, requestId, timeout, timeoutMs };
+    } catch (err: any) {
+      timeout.cleanup();
+
+      if (err instanceof ApiError) {
+        if (!err.retryable || attempt === retries) throw err;
+        lastError = err;
+        await sleep(retryDelayMs(response, attempt), options.signal);
+        continue;
+      }
+
+      if (options.signal?.aborted) {
+        throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+      }
+      if (timeout.timedOut()) {
+        throw new ApiError('TIMEOUT', `Request timed out after ${timeoutMs} ms.`, {
+          provider: options.provider,
+        });
+      }
+
+      lastError = new ApiError('NETWORK', err?.message || 'Network request failed.', {
+        provider: options.provider,
+      });
+      if (attempt === retries) throw lastError;
+      await sleep(retryDelayMs(undefined, attempt), options.signal);
+    }
+  }
+
+  throw lastError || new ApiError('UNKNOWN', 'Request failed.', { provider: options.provider });
+}
+
+export async function fetchJson<T>(options: RequestOptions): Promise<JsonResponse<T>> {
+  const { response, latencyMs, requestId, timeout, timeoutMs } = await fetchWithRetry(options);
+  try {
+    const data = await new Promise<T>((resolve, reject) => {
+      if (timeout.controller.signal.aborted) {
+        reject(new Error('Aborted'));
+        return;
+      }
+      const onAbort = (): void => reject(new Error('Aborted'));
+      timeout.controller.signal.addEventListener('abort', onAbort, { once: true });
+      response.json()
+        .then((parsed) => {
+          timeout.controller.signal.removeEventListener('abort', onAbort);
+          resolve(parsed as T);
+        })
+        .catch((err) => {
+          timeout.controller.signal.removeEventListener('abort', onAbort);
+          reject(err);
+        });
+    });
+    return { data, latencyMs, requestId };
+  } catch {
+    if (options.signal?.aborted) {
+      throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+    }
+    if (timeout.timedOut()) {
+      throw new ApiError('TIMEOUT', `Request timed out after ${timeoutMs} ms.`, {
+        provider: options.provider,
+      });
+    }
+    throw new ApiError('BAD_REQUEST', 'Provider returned invalid JSON.', {
+      provider: options.provider,
+    });
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+/** Parse an OpenAI-compatible SSE stream and emit text deltas as they arrive. */
+export async function streamSse(options: StreamOptions): Promise<StreamResponse> {
+  const started = Date.now();
+  const { response, requestId, timeout, timeoutMs } = await fetchWithRetry(options);
+
+  if (!response.body) {
+    timeout.cleanup();
+    throw new ApiError('NETWORK', 'Provider returned an empty stream.', {
+      provider: options.provider,
+    });
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let model: string | undefined;
+  let usage: StreamResponse['usage'];
+
+  const onBodyAbort = (): void => {
+    reader.cancel().catch(() => {});
+  };
+  if (timeout.controller.signal.aborted) {
+    reader.cancel().catch(() => {});
+  } else {
+    timeout.controller.signal.addEventListener('abort', onBodyAbort, { once: true });
+  }
+
+  const consumeEvent = (event: string): boolean => {
+    const dataLines = event
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart())
+      .filter((line) => line.length > 0);
+
+    if (dataLines.length === 0) return false;
+
+    for (const payload of dataLines) {
+      if (payload.trim() === '[DONE]') return true;
+      try {
+        const parsed: any = JSON.parse(payload);
+        if (parsed?.model) model = parsed.model;
+        if (parsed?.usage) {
+          usage = {
+            promptTokens: parsed.usage.prompt_tokens ?? parsed.usage.promptTokens ?? 0,
+            completionTokens: parsed.usage.completion_tokens ?? parsed.usage.completionTokens ?? 0,
+            totalTokens: parsed.usage.total_tokens ?? parsed.usage.totalTokens ?? 0,
+          };
+        }
+        const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content;
+        if (typeof delta === 'string' && delta.length > 0) {
+          content += delta;
+          options.onDelta?.(delta, content);
+        }
+      } catch {
+        // A malformed SSE frame should not destroy the whole response.
+      }
+    }
+    return false;
+  };
+
+  try {
+    for (;;) {
+      if (timeout.controller.signal.aborted) {
+        if (timeout.timedOut()) {
+          throw new ApiError('TIMEOUT', `Request timed out after ${timeoutMs} ms.`, {
+            provider: options.provider,
+          });
+        }
+        throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+      }
+
+      const { done, value } = await reader.read();
+      if (timeout.controller.signal.aborted) {
+        if (timeout.timedOut()) {
+          throw new ApiError('TIMEOUT', `Request timed out after ${timeoutMs} ms.`, {
+            provider: options.provider,
+          });
+        }
+        throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+      }
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      buffer = buffer.replace(/\r\n/g, '\n');
+
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const event = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        if (consumeEvent(event)) {
+          reader.cancel().catch(() => {});
+          return { content, model, usage, latencyMs: Date.now() - started, requestId };
+        }
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+
+    if (buffer.trim().length > 0) consumeEvent(buffer);
+  } catch (err: any) {
+    if (err instanceof ApiError) throw err;
+    if (timeout.timedOut()) {
+      throw new ApiError('TIMEOUT', `Request timed out after ${timeoutMs} ms.`, {
+        provider: options.provider,
+      });
+    }
+    if (options.signal?.aborted || err?.name === 'AbortError') {
+      throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+    }
+    throw err;
+  } finally {
+    timeout.controller.signal.removeEventListener('abort', onBodyAbort);
+    reader.releaseLock();
+    timeout.cleanup();
+  }
+
+  return { content, model, usage, latencyMs: Date.now() - started, requestId };
+}
