@@ -76,6 +76,8 @@ const api: IElectronAPI = {
   memorySaveInstructions: (instructions) => ipcRenderer.invoke('memory:save-instructions', instructions),
   memoryRelinkProject: (oldProjectPath: string, newProjectPath: string) =>
     ipcRenderer.invoke('memory:relink-project', { oldProjectPath, newProjectPath }),
+  memoryExportPack: () => ipcRenderer.invoke('memory:export-pack'),
+  memoryImportPack: (options) => ipcRenderer.invoke('memory:import-pack', options),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (settings) => ipcRenderer.invoke('settings:set', settings),
   settingsTestProvider: (provider, apiKey?: string, baseUrl?: string, modelId?: string) =>

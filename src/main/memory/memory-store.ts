@@ -18,10 +18,39 @@ import {
 } from '../workspace/project-index';
 
 export const MEMORY_SCHEMA_VERSION = 1;
-export const MAX_FORMATTED_MEMORY_CONTEXT_CHARS = 3200;
+export const MAX_FORMATTED_MEMORY_CONTEXT_CHARS = 4400;
 const MAX_MEMORY_TITLE_CHARS = 120;
 const MAX_MEMORY_CONTENT_CHARS = 2000;
 const MAX_CUSTOM_INSTR_SECTION_CHARS = 900;
+
+const PROFILE_INTENT_ANCHORS = [
+  'mahi',
+  'ebnul',
+  'portfolio',
+  'resume',
+  'skills',
+  'projects',
+  'architecture',
+  'education',
+];
+
+function expandProfileIntentTokens(rawQuery: string, baseTokens: string[]): string[] {
+  const normalized = String(rawQuery || '').normalize('NFC').toLowerCase();
+  const isProfileIntent =
+    /\b(about me|myself|who am i|my profile|my bio|my resume|my cv|cover letter|introduce me|my projects?|my skills?|my stack|my education|my background|my coding|about ebnul)\b/i.test(
+      normalized
+    ) ||
+    /(আমার সম্পর্কে|আমি কে|আমার প্রোজেক্ট|আমার স্কিল|আমার শিক্ষা|সিভি|পরিচয়|আমার বায়ো)/u.test(
+      normalized
+    );
+
+  if (!isProfileIntent) return baseTokens;
+  const combined = [...baseTokens];
+  for (const anchor of PROFILE_INTENT_ANCHORS) {
+    if (!combined.includes(anchor)) combined.push(anchor);
+  }
+  return combined;
+}
 
 const RECOGNIZED_CREDENTIAL_PATTERNS: RegExp[] = [
   /\bgsk_[A-Za-z0-9]{16,}\b/,
@@ -335,6 +364,90 @@ export class MemoryStore {
     return { ok: true, updatedCount };
   }
 
+  public importPack(
+    pack: {
+      customInstructions?: Partial<CustomInstructions>;
+      memories?: Array<{
+        id?: string;
+        title?: string;
+        content?: string;
+        scope?: MemoryScope;
+        projectPath?: string;
+        visibility?: MemoryVisibility;
+        enabled?: boolean;
+        pinned?: boolean;
+        tags?: string[];
+      }>;
+    },
+    options?: {
+      visibilityMode?: 'preserve' | 'force_local_only';
+      projectIndex?: ProjectIndexService | null;
+    }
+  ): { ok: boolean; importedCount: number; skippedCount: number; errors: string[] } {
+    if (!pack || typeof pack !== 'object') {
+      return { ok: false, importedCount: 0, skippedCount: 0, errors: ['Invalid JSON profile pack.'] };
+    }
+    const mode = options?.visibilityMode === 'preserve' ? 'preserve' : 'force_local_only';
+    const errors: string[] = [];
+    let importedCount = 0;
+    let skippedCount = 0;
+
+    if (pack.customInstructions && typeof pack.customInstructions === 'object') {
+      try {
+        const ci = pack.customInstructions;
+        this.saveCustomInstructions({
+          enabled: ci.enabled !== undefined ? Boolean(ci.enabled) : this.state.customInstructions.enabled,
+          aboutUser: typeof ci.aboutUser === 'string' ? ci.aboutUser : this.state.customInstructions.aboutUser,
+          responseStyle: typeof ci.responseStyle === 'string' ? ci.responseStyle : this.state.customInstructions.responseStyle,
+          visibility:
+            mode === 'preserve' && ci.visibility === 'all_routes'
+              ? 'all_routes'
+              : 'local_only',
+        });
+      } catch (err: any) {
+        errors.push(String(err?.message || err));
+      }
+    }
+
+    const items = Array.isArray(pack.memories) ? pack.memories : [];
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object') {
+        skippedCount += 1;
+        continue;
+      }
+      const resolvedVisibility: MemoryVisibility =
+        mode === 'preserve' && raw.visibility === 'all_routes' ? 'all_routes' : 'local_only';
+      const saveRes = this.saveMemory(
+        {
+          id: typeof raw.id === 'string' ? raw.id : undefined,
+          title: String(raw.title || '').trim(),
+          content: String(raw.content || '').trim(),
+          scope: raw.scope === 'project' ? 'project' : 'global',
+          projectPath: typeof raw.projectPath === 'string' ? raw.projectPath : undefined,
+          visibility: resolvedVisibility,
+          enabled: raw.enabled !== false,
+          pinned: Boolean(raw.pinned),
+          tags: Array.isArray(raw.tags) ? raw.tags.map((t) => String(t)) : undefined,
+          sourceType: 'manual',
+        },
+        options?.projectIndex
+      );
+      if (saveRes.ok) {
+        importedCount += 1;
+      } else {
+        skippedCount += 1;
+        if (saveRes.error) errors.push(`${raw.title || 'item'}: ${saveRes.error}`);
+      }
+    }
+
+    return {
+      ok: errors.length === 0 || importedCount > 0,
+      importedCount,
+      skippedCount,
+      errors,
+    };
+  }
+
   /**
    * Deterministically selects eligible Custom Instructions & Saved Memories for a query,
    * keeping system instructions strictly separate from reference memory data and capping formatted output.
@@ -388,7 +501,7 @@ export class MemoryStore {
       });
 
       const queryNorm = String(options.query || '').normalize('NFC').toLowerCase().trim();
-      const queryTokens = tokenizeQuery(queryNorm);
+      const queryTokens = expandProfileIntentTokens(queryNorm, tokenizeQuery(queryNorm));
 
       const scored = eligible
         .map((item) => {

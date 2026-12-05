@@ -371,6 +371,23 @@ export function useWorkspaceStore(options: {
     }
   };
 
+  const handleExportMemoryPack = async () => {
+    if (typeof window === 'undefined' || !window.electronAPI?.memoryExportPack) return undefined;
+    return window.electronAPI.memoryExportPack();
+  };
+
+  const handleImportMemoryPack = async (visibilityMode: 'preserve' | 'force_local_only' = 'force_local_only') => {
+    if (typeof window === 'undefined' || !window.electronAPI?.memoryImportPack) return undefined;
+    const res = await window.electronAPI.memoryImportPack({ visibilityMode });
+    if (res?.ok && !res.canceled) {
+      await loadMemorySnapshot();
+      const refreshedSettings = await window.electronAPI.settingsGet?.();
+      if (refreshedSettings) setSettings(refreshedSettings);
+      setOutboundPreview(null);
+    }
+    return res;
+  };
+
   const handleDeleteSession = async (id: string) => {
     if (typeof window === 'undefined' || !window.electronAPI?.sessionDelete) return;
     if (!await window.electronAPI.sessionDelete(id)) return;
@@ -1094,6 +1111,8 @@ export function useWorkspaceStore(options: {
     handleDeleteMemoryItem,
     handleSaveCustomInstructions,
     handleRelinkMemoryProject,
+    handleExportMemoryPack,
+    handleImportMemoryPack,
     selectedEngine,
     setSelectedEngine,
     routingPolicy,

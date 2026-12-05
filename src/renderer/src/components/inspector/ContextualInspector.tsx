@@ -45,6 +45,8 @@ interface ContextualInspectorProps {
   onToggleMemoryItem?: (params: { id: string; enabled?: boolean; pinned?: boolean; visibility?: MemoryVisibility }) => Promise<void> | void;
   onDeleteMemoryItem?: (id: string) => Promise<void> | void;
   onRelinkProject?: (oldProjectPath: string, newProjectPath: string) => Promise<void> | void;
+  onExportMemoryPack?: () => Promise<{ ok: boolean; filePath?: string; canceled?: boolean; error?: string } | undefined>;
+  onImportMemoryPack?: () => Promise<{ ok: boolean; importedCount?: number; skippedCount?: number; canceled?: boolean; error?: string } | undefined>;
 }
 
 export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
@@ -72,9 +74,12 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
   onToggleMemoryItem,
   onDeleteMemoryItem,
   onRelinkProject,
+  onExportMemoryPack,
+  onImportMemoryPack,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [memoryScopeFilter, setMemoryScopeFilter] = useState<'all' | 'global' | 'project'>('all');
+  const [memoryNotice, setMemoryNotice] = useState('');
   const [searchResults, setSearchResults] = useState<WorkspaceCitation[]>([]);
   const [filePreview, setFilePreview] = useState<{
     relativePath: string;
@@ -704,34 +709,92 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
                   />
                   <span>Saved Memory {memoryEnabled ? 'On' : 'Off'}</span>
                 </label>
-                {onOpenMemoryModal && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOpenMemoryModal({
-                        title: '',
-                        content: '',
-                        scope: projectSummary ? 'project' : 'global',
-                        projectPath: projectSummary?.rootPath,
-                        visibility: 'local_only',
-                        sourceType: 'manual',
-                      })
-                    }
-                    style={{
-                      padding: '5px 10px',
-                      borderRadius: '6px',
-                      border: 'none',
-                      background: 'var(--omni-accent-strong)',
-                      color: '#FFFFFF',
-                      fontSize: '12.5px',
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    + New Memory
-                  </button>
-                )}
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                  {onImportMemoryPack && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await onImportMemoryPack();
+                        if (res?.canceled) return;
+                        if (res?.ok) {
+                          setMemoryNotice(`Imported ${res.importedCount ?? 0} memory item(s) as Local only.`);
+                        } else {
+                          setMemoryNotice(res?.error || 'Import failed.');
+                        }
+                      }}
+                      style={{
+                        padding: '5px 9px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--omni-border)',
+                        background: 'var(--omni-bg)',
+                        color: 'var(--omni-text-secondary)',
+                        fontSize: '12px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Import Pack
+                    </button>
+                  )}
+                  {onExportMemoryPack && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await onExportMemoryPack();
+                        if (res?.canceled) return;
+                        if (res?.ok && res.filePath) {
+                          setMemoryNotice(`Exported pack to ${res.filePath}`);
+                        } else {
+                          setMemoryNotice(res?.error || 'Export failed.');
+                        }
+                      }}
+                      style={{
+                        padding: '5px 9px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--omni-border)',
+                        background: 'var(--omni-bg)',
+                        color: 'var(--omni-text-secondary)',
+                        fontSize: '12px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Export Pack
+                    </button>
+                  )}
+                  {onOpenMemoryModal && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenMemoryModal({
+                          title: '',
+                          content: '',
+                          scope: projectSummary ? 'project' : 'global',
+                          projectPath: projectSummary?.rootPath,
+                          visibility: 'local_only',
+                          sourceType: 'manual',
+                        })
+                      }
+                      style={{
+                        padding: '5px 10px',
+                        borderRadius: '6px',
+                        border: 'none',
+                        background: 'var(--omni-accent-strong)',
+                        color: '#FFFFFF',
+                        fontSize: '12.5px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      + New Memory
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {memoryNotice && (
+                <div style={{ padding: '7px 10px', borderRadius: '6px', border: '1px solid var(--omni-border)', background: 'var(--omni-bg)', fontSize: '12px', color: 'var(--omni-accent)' }}>
+                  {memoryNotice}
+                </div>
+              )}
 
               {!memoryEnabled && (
                 <div style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--omni-warning-border)', background: 'var(--omni-warning-bg)', fontSize: '12px', color: 'var(--omni-warning)' }}>

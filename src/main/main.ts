@@ -1385,6 +1385,48 @@ handleRendererRequest('memory:relink-project', async (_event, params: { oldProje
   return memoryStore.relinkProject(params?.oldProjectPath || '', params?.newProjectPath || '');
 });
 
+handleRendererRequest('memory:export-pack', async () => {
+  if (!mainWindow) return { ok: false, error: 'Main window unavailable.' };
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export Personal Profile & Memory Pack',
+    defaultPath: 'omnifree-profile-pack.json',
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  });
+  if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+  fs.writeFileSync(res.filePath, JSON.stringify(memoryStore.getSnapshot(), null, 2), { encoding: 'utf-8', mode: 0o600 });
+  return { ok: true, filePath: res.filePath };
+});
+
+handleRendererRequest('memory:import-pack', async (_event, options?: { visibilityMode?: 'preserve' | 'force_local_only' }) => {
+  if (!mainWindow) return { ok: false, error: 'Main window unavailable.' };
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: 'Import Personal Profile & Memory Pack',
+    properties: ['openFile'],
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  });
+  if (res.canceled || res.filePaths.length === 0) return { ok: false, canceled: true };
+  const filePath = res.filePaths[0];
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
+      return { ok: false, error: 'Profile pack file must be a regular JSON file under 2 MB.' };
+    }
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    const imported = memoryStore.importPack(parsed, {
+      visibilityMode: options?.visibilityMode || 'force_local_only',
+      projectIndex,
+    });
+    return {
+      ok: imported.ok,
+      importedCount: imported.importedCount,
+      skippedCount: imported.skippedCount,
+      error: imported.errors.length > 0 ? imported.errors.join(' | ') : undefined,
+    };
+  } catch (err: any) {
+    return { ok: false, error: `Failed to import profile pack: ${err?.message || err}` };
+  }
+});
+
 handleRendererRequest('settings:get', async () => {
   return getSafeRendererSettings();
 });

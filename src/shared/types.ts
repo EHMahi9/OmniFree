@@ -715,6 +715,16 @@ export interface IElectronAPI {
   memoryDelete?: (id: string) => Promise<{ ok: boolean }>;
   memorySaveInstructions?: (instructions: CustomInstructions) => Promise<CustomInstructions>;
   memoryRelinkProject?: (oldProjectPath: string, newProjectPath: string) => Promise<{ ok: boolean; updatedCount: number }>;
+  memoryExportPack?: () => Promise<{ ok: boolean; filePath?: string; canceled?: boolean; error?: string }>;
+  memoryImportPack?: (options?: {
+    visibilityMode?: 'preserve' | 'force_local_only';
+  }) => Promise<{
+    ok: boolean;
+    importedCount?: number;
+    skippedCount?: number;
+    canceled?: boolean;
+    error?: string;
+  }>;
   settingsGet?: () => Promise<UniversalAppSettings>;
   settingsSet?: (settings: Partial<UniversalAppSettings>) => Promise<UniversalAppSettings>;
   settingsTestProvider?: (provider: RuntimeProvider, apiKey?: string, baseUrl?: string, modelId?: string) => Promise<ProviderTestResult>;

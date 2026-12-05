@@ -394,6 +394,8 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
         onToggleMemoryItem={store.handleToggleMemoryItem}
         onDeleteMemoryItem={store.handleDeleteMemoryItem}
         onRelinkProject={store.handleRelinkMemoryProject}
+        onExportMemoryPack={store.handleExportMemoryPack}
+        onImportMemoryPack={() => store.handleImportMemoryPack('force_local_only')}
       />
 
       {/* Modals */}
