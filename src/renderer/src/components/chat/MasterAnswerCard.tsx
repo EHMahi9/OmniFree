@@ -6,16 +6,20 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface MasterAnswerCardProps {
   turn: CouncilTurn;
+  continuationDisabled?: boolean;
   onInspectCitation?: (citation: WorkspaceCitation) => void;
   onReviewAnswer?: (turn: CouncilTurn) => void;
+  onContinueTurn?: (turn: CouncilTurn) => void;
   onOpenReviewInspector?: (turnId: string) => void;
   onSaveArtifact?: (turn: CouncilTurn, candidateIndex?: number) => void;
 }
 
 export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
   turn,
+  continuationDisabled = false,
   onInspectCitation,
   onReviewAnswer,
+  onContinueTurn,
   onOpenReviewInspector,
   onSaveArtifact,
 }) => {
@@ -46,7 +50,10 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
     turn.status === 'generating' ||
     turn.status === 'critiquing' ||
     turn.status === 'synthesizing';
-  const isStopped = turn.status === 'stopped' || turn.status === 'cancelled';
+  const isStopped = turn.status === 'stopped' || turn.status === 'cancelled' || turn.completionOutcome === 'stopped';
+  const isOutputLimit = !isStreaming && turn.completionOutcome === 'output_limit';
+  const isInterrupted = !isStreaming && turn.completionOutcome === 'interrupted';
+  const isTimedOut = !isStreaming && turn.completionOutcome === 'timeout';
 
   const artifactCandidates = useMemo(
     () => (turn.masterAnswer ? extractArtifactsFromMarkdown(turn.masterAnswer, turn.userPrompt.slice(0, 48)) : []),
@@ -188,6 +195,22 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
               </span>
             ) : null}
 
+            {turn.continuationOfTurnId && (
+              <span
+                style={{
+                  fontSize: '11.5px',
+                  fontWeight: 500,
+                  color: 'var(--omni-accent)',
+                  background: 'var(--omni-accent-bg)',
+                  border: '1px solid var(--omni-accent-border)',
+                  padding: '2px 7px',
+                  borderRadius: '999px',
+                }}
+              >
+                Continuation
+              </span>
+            )}
+
             {isStopped && (
               <span
                 style={{
@@ -201,6 +224,56 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
                 }}
               >
                 Stopped
+              </span>
+            )}
+
+            {isOutputLimit && (
+              <span
+                title={turn.finishReason ? `Provider finish_reason: ${turn.finishReason}` : 'Provider reached max output tokens'}
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  color: 'var(--omni-warning)',
+                  background: 'var(--omni-warning-bg)',
+                  border: '1px solid var(--omni-warning-border)',
+                  padding: '2px 8px',
+                  borderRadius: '999px',
+                }}
+              >
+                Output limit reached
+              </span>
+            )}
+
+            {isInterrupted && (
+              <span
+                title={turn.finishReason ? `Stream reason: ${turn.finishReason}` : 'Stream ended unexpectedly'}
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  color: 'var(--omni-danger)',
+                  background: 'var(--omni-danger-bg)',
+                  border: '1px solid var(--omni-danger-border)',
+                  padding: '2px 8px',
+                  borderRadius: '999px',
+                }}
+              >
+                Stream interrupted
+              </span>
+            )}
+
+            {isTimedOut && (
+              <span
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  color: 'var(--omni-danger)',
+                  background: 'var(--omni-danger-bg)',
+                  border: '1px solid var(--omni-danger-border)',
+                  padding: '2px 8px',
+                  borderRadius: '999px',
+                }}
+              >
+                Timed out
               </span>
             )}
 
@@ -334,10 +407,53 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
               >
                 {turn.error || 'Model request failed.'}
               </div>
-              {turn.masterAnswer && <MarkdownRenderer content={turn.masterAnswer} />}
+              {turn.masterAnswer && <MarkdownRenderer content={turn.masterAnswer} isStreaming={false} />}
             </div>
           ) : turn.masterAnswer ? (
-            <MarkdownRenderer content={turn.masterAnswer} />
+            <>
+              <MarkdownRenderer content={turn.masterAnswer} isStreaming={isStreaming} />
+              {isOutputLimit && (
+                <div
+                  style={{
+                    marginTop: '12px',
+                    padding: '10px 14px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--omni-warning-border)',
+                    background: 'var(--omni-warning-bg)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '12px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span style={{ fontSize: '13px', color: 'var(--omni-warning)', fontWeight: 500 }}>
+                    Response truncated at the{' '}
+                    {turn.effectiveMaxTokens ? `${turn.effectiveMaxTokens.toLocaleString()}-token` : 'model'} output limit.
+                  </span>
+                  {onContinueTurn && (
+                    <button
+                      type="button"
+                      disabled={continuationDisabled}
+                      onClick={() => onContinueTurn(turn)}
+                      style={{
+                        padding: '6px 12px',
+                        borderRadius: '6px',
+                        border: 'none',
+                        background: continuationDisabled ? 'var(--omni-border)' : 'var(--omni-accent-strong)',
+                        color: '#FFFFFF',
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        cursor: continuationDisabled ? 'not-allowed' : 'pointer',
+                        opacity: continuationDisabled ? 0.65 : 1,
+                      }}
+                    >
+                      Continue generating
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
           ) : isStopped ? (
             <div style={{ color: 'var(--omni-text-muted)', fontSize: '14px', fontStyle: 'italic' }}>
               Stopped before output arrived.

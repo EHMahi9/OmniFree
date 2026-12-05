@@ -289,8 +289,10 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
               <MasterAnswerCard
                 key={turn.id}
                 turn={turn}
+                continuationDisabled={Boolean(store.activeSessionRun)}
                 onInspectCitation={store.openCitationInInspector}
                 onReviewAnswer={(t) => void store.handleReviewTurn(t)}
+                onContinueTurn={(t) => void store.handleContinueTurn(t)}
                 onOpenReviewInspector={store.openReviewInInspector}
                 onSaveArtifact={(t, idx) => void store.handleSaveArtifactFromTurn(t, idx)}
               />
@@ -326,6 +328,8 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
           onEngineChange={store.setSelectedEngine}
           routingPolicy={store.routingPolicy}
           onRoutingPolicyChange={store.setRoutingPolicy}
+          responseLength={store.responseLength}
+          onResponseLengthChange={store.setResponseLength}
           ollamaStatus={store.ollamaStatus}
           projectSummary={store.projectSummary}
           includeProjectSearch={store.includeProjectSearch}

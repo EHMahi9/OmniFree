@@ -17,6 +17,7 @@ import type {
   OllamaStatus,
   OmniEngine,
   ProviderId,
+  ResponseLengthMode,
   RoutingPolicy,
   UniversalAppSettings,
   UniversalChatSession,
@@ -105,10 +106,12 @@ export function useWorkspaceStore(options: {
 
   const [selectedEngine, setSelectedEngine] = useState<OmniEngine>('gpt-oss-120b');
   const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy>('free_cloud');
+  const [responseLength, setResponseLength] = useState<ResponseLengthMode>('standard');
 
   const [activeRuns, setActiveRuns] = useState<Record<string, ActiveRunState>>({});
   const activeRunsRef = useRef<Record<string, ActiveRunState>>({});
   const abortedQueryIdsRef = useRef<Set<string>>(new Set());
+  const inFlightSubmitRef = useRef<boolean>(false);
 
   const [artifacts, setArtifacts] = useState<WorkspaceArtifact[]>([]);
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
@@ -405,16 +408,29 @@ export function useWorkspaceStore(options: {
     return Object.values(activeRuns).find((r) => r.sessionId === sid);
   })();
 
-  const handleSendPrompt = async (
-    prompt: string,
-    depthMode: ConsensusDepthMode,
-    leadModel: ProviderId | string,
-    selectedModels: Array<ProviderId | string>,
-    chosenEngine: OmniEngine = selectedEngine,
-    explicitPolicy: RoutingPolicy = routingPolicy,
-    explicitAttachments: string[] = attachedPaths
-  ): Promise<boolean> => {
-    if (!prompt.trim() || !activeSession) return false;
+  const executeQueryRun = async (params: {
+    prompt: string;
+    displayPrompt?: string;
+    depthMode: ConsensusDepthMode;
+    leadModel: ProviderId | string;
+    selectedModels: Array<ProviderId | string>;
+    chosenEngine: OmniEngine;
+    explicitPolicy: RoutingPolicy;
+    explicitAttachments: string[];
+    continueFromTurnId?: string;
+  }): Promise<boolean> => {
+    const {
+      prompt,
+      displayPrompt = prompt,
+      depthMode,
+      leadModel,
+      selectedModels,
+      chosenEngine,
+      explicitPolicy,
+      explicitAttachments,
+      continueFromTurnId,
+    } = params;
+    if (!prompt.trim() || !activeSession || inFlightSubmitRef.current) return false;
     const sessionId = activeSession.id;
     if (Object.values(activeRunsRef.current).some((r) => r.sessionId === sessionId)) return false;
 
@@ -427,6 +443,7 @@ export function useWorkspaceStore(options: {
       return false;
     }
 
+    inFlightSubmitRef.current = true;
     const queryId = `query-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const placeholderId = `turn-${queryId}`;
 
@@ -437,7 +454,11 @@ export function useWorkspaceStore(options: {
         runId: queryId,
         sessionId,
         turnId: placeholderId,
-        phaseLabel: chosenEngine === 'council_pro' ? 'Starting Council...' : 'Starting model...',
+        phaseLabel: continueFromTurnId
+          ? 'Continuing answer...'
+          : chosenEngine === 'council_pro'
+            ? 'Starting Council...'
+            : 'Starting model...',
       },
     }));
 
@@ -447,8 +468,10 @@ export function useWorkspaceStore(options: {
       sessionId,
       engine: chosenEngine,
       routingPolicy: explicitPolicy,
+      responseLength,
+      continuationOfTurnId: continueFromTurnId,
       timestamp: new Date().toISOString(),
-      userPrompt: prompt,
+      userPrompt: displayPrompt,
       depthMode,
       leadModel: leadModel as ProviderId,
       masterAnswer: '',
@@ -469,8 +492,10 @@ export function useWorkspaceStore(options: {
         queryId,
         sessionId,
         engine: chosenEngine,
-        prompt,
+        prompt: displayPrompt,
         routingPolicy: explicitPolicy,
+        responseLength,
+        continueFromTurnId,
         attachments: explicitAttachments,
         includeProjectSearch,
         depthMode,
@@ -482,6 +507,7 @@ export function useWorkspaceStore(options: {
         patchTurnAcrossState(sessionId, placeholderId, (t) => ({
           ...t,
           status: 'error',
+          completionOutcome: 'error',
           error: 'Query handler unavailable.',
         }));
         return false;
@@ -498,12 +524,17 @@ export function useWorkspaceStore(options: {
           contextPreview: res.contextPreview,
           resolvedModelLabel: res.resolvedModelLabel,
           resolvedProvider: res.resolvedProvider,
+          responseLength: res.responseLength ?? responseLength,
+          effectiveMaxTokens: res.effectiveMaxTokens,
+          finishReason: res.finishReason,
+          completionOutcome: res.completionOutcome || 'completed',
+          continuationOfTurnId: res.continuationOfTurnId ?? continueFromTurnId,
           usage: res.usage,
           estimatedCostUsd: res.estimatedCostUsd,
           latencyMs: res.latencyMs,
           status: 'completed',
         }));
-        setAttachedPaths([]);
+        if (!continueFromTurnId) setAttachedPaths([]);
         await loadSessions();
         window.electronAPI?.billingGetStatus?.().then((bst) => bst && setBillingStatus(bst)).catch(() => {});
         window.electronAPI?.settingsGet?.().then((st) => st && setSettings(st)).catch(() => {});
@@ -514,6 +545,9 @@ export function useWorkspaceStore(options: {
         abortedQueryIdsRef.current.delete(queryId);
         patchTurnAcrossState(sessionId, placeholderId, (t) => ({
           ...t,
+          masterAnswer: res.response || t.masterAnswer || '',
+          finishReason: res.finishReason,
+          completionOutcome: 'stopped',
           status: 'stopped',
           error: undefined,
         }));
@@ -523,6 +557,9 @@ export function useWorkspaceStore(options: {
       patchTurnAcrossState(sessionId, placeholderId, (t) => ({
         ...t,
         masterAnswer: res.response || t.masterAnswer || '',
+        finishReason: res.finishReason,
+        completionOutcome: res.completionOutcome || (res.code === 'TIMEOUT' ? 'timeout' : 'error'),
+        effectiveMaxTokens: res.effectiveMaxTokens,
         status: 'error',
         error: res.error || (res as any).message || 'Query failed.',
       }));
@@ -533,22 +570,64 @@ export function useWorkspaceStore(options: {
     } catch (err: any) {
       if (abortedQueryIdsRef.current.has(queryId)) {
         abortedQueryIdsRef.current.delete(queryId);
-        patchTurnAcrossState(sessionId, placeholderId, (t) => ({ ...t, status: 'stopped', error: undefined }));
+        patchTurnAcrossState(sessionId, placeholderId, (t) => ({
+          ...t,
+          completionOutcome: 'stopped',
+          status: 'stopped',
+          error: undefined,
+        }));
         return false;
       }
       patchTurnAcrossState(sessionId, placeholderId, (t) => ({
         ...t,
+        completionOutcome: 'error',
         status: 'error',
         error: err?.message || 'Unexpected error querying model.',
       }));
       return false;
     } finally {
+      inFlightSubmitRef.current = false;
       setRunsState((prev) => {
         const copy = { ...prev };
         delete copy[queryId];
         return copy;
       });
     }
+  };
+
+  const handleSendPrompt = async (
+    prompt: string,
+    depthMode: ConsensusDepthMode,
+    leadModel: ProviderId | string,
+    selectedModels: Array<ProviderId | string>,
+    chosenEngine: OmniEngine = selectedEngine,
+    explicitPolicy: RoutingPolicy = routingPolicy,
+    explicitAttachments: string[] = attachedPaths
+  ): Promise<boolean> =>
+    executeQueryRun({
+      prompt,
+      depthMode,
+      leadModel,
+      selectedModels,
+      chosenEngine,
+      explicitPolicy,
+      explicitAttachments,
+    });
+
+  const handleContinueTurn = async (targetTurn: CouncilTurn): Promise<boolean> => {
+    const targetEngine = targetTurn.engine || selectedEngine;
+    const targetPolicy = targetTurn.routingPolicy || routingPolicy;
+    return executeQueryRun({
+      prompt: `Continue generating from previous cutoff (${targetTurn.id})`,
+      displayPrompt: 'Continue generating from previous response',
+      depthMode: targetTurn.depthMode || settings.defaultDepthMode || 'fast',
+      leadModel: targetTurn.leadModel || settings.defaultLeadModel || 'chatgpt',
+      selectedModels: [...DEFAULT_COUNCIL_MEMBERS],
+      chosenEngine: targetEngine,
+      explicitPolicy: targetPolicy,
+      explicitAttachments: [],
+      continueFromTurnId: targetTurn.id,
+    });
   };
 
   const handleAbortActiveRun = async () => {
@@ -796,6 +875,8 @@ export function useWorkspaceStore(options: {
       setRoutingPolicy(next);
       void handleUpdateSettings({ routingPolicy: next });
     },
+    responseLength,
+    setResponseLength,
     activeSessionRun,
     artifacts,
     selectedArtifactId,
@@ -827,6 +908,7 @@ export function useWorkspaceStore(options: {
     handleDeleteSession,
     handleUpdateSettings,
     handleSendPrompt,
+    handleContinueTurn,
     handleAbortActiveRun,
     handleReviewTurn,
     handleOpenProject,

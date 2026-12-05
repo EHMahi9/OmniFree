@@ -9,6 +9,7 @@ import {
   isOllamaEngine,
   isPolicyAllowed,
   resolveModelKey,
+  supportsLongOutput,
 } from '../../../../shared/models';
 import type {
   BillingStatus,
@@ -16,6 +17,7 @@ import type {
   OllamaStatus,
   OmniEngine,
   ProviderId,
+  ResponseLengthMode,
   RoutingPolicy,
   WorkspaceCitation,
   WorkspaceProjectSummary,
@@ -47,6 +49,8 @@ interface ModernComposerProps {
   onEngineChange?: (engine: OmniEngine) => void;
   routingPolicy?: RoutingPolicy;
   onRoutingPolicyChange?: (policy: RoutingPolicy) => void;
+  responseLength?: ResponseLengthMode;
+  onResponseLengthChange?: (mode: ResponseLengthMode) => void;
   ollamaStatus?: OllamaStatus;
   projectSummary?: WorkspaceProjectSummary | null;
   includeProjectSearch?: boolean;
@@ -78,6 +82,8 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
   onEngineChange,
   routingPolicy = 'free_cloud',
   onRoutingPolicyChange,
+  responseLength = 'standard',
+  onResponseLengthChange,
   ollamaStatus,
   projectSummary,
   includeProjectSearch = true,
@@ -684,6 +690,33 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
                 }}
               >
                 <div style={{ fontWeight: 600, color: 'var(--omni-text)' }}>Advanced Options</div>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', color: 'var(--omni-text-muted)', fontSize: '12px' }}>
+                  Response Length
+                  <select
+                    aria-label="Response length"
+                    value={responseLength}
+                    onChange={(e) => onResponseLengthChange?.(e.target.value as ResponseLengthMode)}
+                    style={{
+                      padding: '6px 8px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-bg)',
+                      color: 'var(--omni-text)',
+                      fontSize: '13px',
+                    }}
+                  >
+                    <option value="standard">Standard (4,096 tokens)</option>
+                    <option value="long">Long (8,192 tokens · GPT-OSS 120B)</option>
+                  </select>
+                  <span style={{ fontSize: '11.5px', color: 'var(--omni-text-faint)', lineHeight: 1.4 }}>
+                    {responseLength === 'long'
+                      ? supportsLongOutput(chosenEngine)
+                        ? '8,192 output tokens active for GPT-OSS 120B.'
+                        : 'Standard model budget applies on this route; 8,192 Long applies on GPT-OSS 120B.'
+                      : 'Standard 4,096 output budget active.'}
+                  </span>
+                </label>
+
                 <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', color: 'var(--omni-text-muted)', fontSize: '12px' }}>
                   Council Depth
                   <select

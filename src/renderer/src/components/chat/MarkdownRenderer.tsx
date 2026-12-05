@@ -4,6 +4,7 @@ import { parseMarkdown, type InlineToken, type MarkdownBlock } from '../../../..
 interface MarkdownRendererProps {
   content: string;
   compact?: boolean;
+  isStreaming?: boolean;
 }
 
 const InlineTokens: React.FC<{ tokens: InlineToken[] }> = ({ tokens }) => (
@@ -58,10 +59,11 @@ const InlineTokens: React.FC<{ tokens: InlineToken[] }> = ({ tokens }) => (
   </>
 );
 
-const CodeBlockView: React.FC<{ lang: string; code: string; unclosed?: boolean }> = ({
+const CodeBlockView: React.FC<{ lang: string; code: string; unclosed?: boolean; isStreaming?: boolean }> = ({
   lang,
   code,
   unclosed,
+  isStreaming = false,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -97,7 +99,7 @@ const CodeBlockView: React.FC<{ lang: string; code: string; unclosed?: boolean }
         }}
       >
         <span style={{ fontFamily: 'var(--omni-font-mono)', fontWeight: 600 }}>
-          {lang || 'text'}{unclosed ? ' (streaming...)' : ''}
+          {lang || 'text'}{unclosed ? (isStreaming ? ' (streaming...)' : ' (incomplete block)') : ''}
         </span>
         <button
           type="button"
@@ -134,11 +136,15 @@ const CodeBlockView: React.FC<{ lang: string; code: string; unclosed?: boolean }
   );
 };
 
-const BlockView: React.FC<{ block: MarkdownBlock; compact?: boolean }> = ({ block, compact }) => {
+const BlockView: React.FC<{ block: MarkdownBlock; compact?: boolean; isStreaming?: boolean }> = ({
+  block,
+  compact,
+  isStreaming = false,
+}) => {
   if (block.type === 'think') {
     return (
       <details
-        open={Boolean(block.unclosed)}
+        open={Boolean(block.unclosed && isStreaming)}
         style={{
           margin: '8px 0 12px 0',
           padding: '8px 12px',
@@ -158,7 +164,11 @@ const BlockView: React.FC<{ block: MarkdownBlock; compact?: boolean }> = ({ bloc
             userSelect: 'none',
           }}
         >
-          {block.unclosed ? 'Reasoning trace (streaming...)' : 'Reasoning trace'}
+          {block.unclosed
+            ? isStreaming
+              ? 'Reasoning trace (streaming...)'
+              : 'Reasoning trace (incomplete)'
+            : 'Reasoning trace'}
         </summary>
         <div
           style={{
@@ -177,7 +187,7 @@ const BlockView: React.FC<{ block: MarkdownBlock; compact?: boolean }> = ({ bloc
     );
   }
   if (block.type === 'code') {
-    return <CodeBlockView lang={block.lang} code={block.code} unclosed={block.unclosed} />;
+    return <CodeBlockView lang={block.lang} code={block.code} unclosed={block.unclosed} isStreaming={isStreaming} />;
   }
   if (block.type === 'hr') {
     return <hr style={{ border: 'none', borderTop: '1px solid var(--omni-border-subtle, #21262d)', margin: '14px 0' }} />;
@@ -307,7 +317,7 @@ const BlockView: React.FC<{ block: MarkdownBlock; compact?: boolean }> = ({ bloc
   );
 };
 
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, compact = false }) => {
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, compact = false, isStreaming = false }) => {
   const blocks = useMemo(() => parseMarkdown(content), [content]);
   return (
     <div
@@ -320,7 +330,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, com
       }}
     >
       {blocks.map((block, idx) => (
-        <BlockView key={idx} block={block} compact={compact} />
+        <BlockView key={idx} block={block} compact={compact} isStreaming={isStreaming} />
       ))}
     </div>
   );
