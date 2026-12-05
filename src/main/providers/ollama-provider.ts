@@ -201,7 +201,7 @@ export class OllamaProvider {
         stream: typeof options.onDelta === 'function',
       },
       signal: options.signal,
-      timeoutMs: options.timeoutMs ?? 120_000,
+      timeoutMs: options.timeoutMs ?? 180_000,
       retries: 0,
       provider: 'ollama',
       rejectRedirects: Boolean(options.requireLoopback) || !isRemote,

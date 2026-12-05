@@ -102,6 +102,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 interface TimeoutHandle {
   controller: AbortController;
+  reset: () => void;
   cleanup: () => void;
   timedOut: () => boolean;
 }
@@ -117,15 +118,26 @@ function createTimeoutHandle(timeoutMs: number, externalSignal?: AbortSignal): T
     externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
-  const timer = setTimeout(() => {
-    didTimeOut = true;
-    controller.abort();
-  }, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const arm = (): void => {
+    if (timer) clearTimeout(timer);
+    if (controller.signal.aborted) return;
+    timer = setTimeout(() => {
+      didTimeOut = true;
+      controller.abort();
+    }, timeoutMs);
+  };
+  arm();
 
   return {
     controller,
+    reset: () => {
+      if (!didTimeOut && !controller.signal.aborted) {
+        arm();
+      }
+    },
     cleanup: () => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       externalSignal?.removeEventListener('abort', onExternalAbort);
     },
     timedOut: () => didTimeOut,
@@ -408,6 +420,10 @@ export async function streamSse(options: StreamOptions): Promise<StreamResponse>
         throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
       }
       if (done) break;
+      if (value && value.byteLength > 0) {
+        // Treat timeoutMs during active SSE streaming as an inactivity window so slow local models can stream long replies.
+        timeout.reset();
+      }
       buffer += decoder.decode(value, { stream: true });
       buffer = buffer.replace(/\r\n/g, '\n');
 

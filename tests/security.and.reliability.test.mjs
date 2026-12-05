@@ -122,6 +122,36 @@ test('HTTP timeout after headers arrive cancels streamSse mid-stream', async () 
   assert.equal(cancelled, true);
 });
 
+test('HTTP streamSse resets idle timeout as chunks arrive for long local generations', async () => {
+  const encoder = new TextEncoder();
+
+  globalThis.fetch = async () =>
+    new Response(
+      new ReadableStream({
+        async start(streamController) {
+          for (const part of ['Step1 ', 'Step2 ', 'Step3 ', 'Done']) {
+            await new Promise((r) => setTimeout(r, 25));
+            streamController.enqueue(encoder.encode(`data: {"choices":[{"delta":{"content":"${part}"}}]}\n\n`));
+          }
+          streamController.enqueue(encoder.encode('data: [DONE]\n\n'));
+          streamController.close();
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } }
+    );
+
+  // Total stream takes >100ms, while timeoutMs=60ms only triggers if no chunk arrives for 60ms.
+  const deltas = [];
+  const res = await streamSse({
+    url: 'https://example.test/long-active-sse',
+    timeoutMs: 60,
+    retries: 0,
+    onDelta: (d) => deltas.push(d),
+  });
+  assert.equal(res.content, 'Step1 Step2 Step3 Done');
+  assert.deepEqual(deltas, ['Step1 ', 'Step2 ', 'Step3 ', 'Done']);
+});
+
 // ---------------------------------------------------------------------------
 // 2. Antigravity Bridge Security & Per-Request Isolation
 // ---------------------------------------------------------------------------
