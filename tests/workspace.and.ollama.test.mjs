@@ -6,11 +6,14 @@ import path from 'node:path';
 
 import {
   parseInlines,
+  parseMarkdown,
 } from '../dist-electron/shared/markdown.js';
 import {
   extractArtifactsFromMarkdown,
 } from '../dist-electron/shared/artifacts.js';
 import {
+  CUSTOM_ENDPOINT_PRESETS,
+  MODEL_CATALOG,
   isLoopbackOllamaUrl,
   isOllamaEngine,
   isPolicyAllowed,
@@ -19,6 +22,7 @@ import {
   OllamaProvider,
   normalizeOllamaBaseUrl,
 } from '../dist-electron/main/providers/ollama-provider.js';
+import { CustomOpenAiProvider } from '../dist-electron/main/providers/custom-provider.js';
 import { FastApiManager } from '../dist-electron/main/providers/api-manager.js';
 import { CloudSpendGuard } from '../dist-electron/main/billing/cloud-spend-guard.js';
 import { CouncilEngine } from '../dist-electron/main/consensus/council-engine.js';
@@ -466,4 +470,123 @@ test('CloudSpendGuard enforces hard cap across concurrent calls and Council answ
   });
   assert.equal(reviewRes.status, 'error');
   assert.match(reviewRes.error, /spend cap/i);
+});
+
+test('OpenRouter live free models & custom DeepSeek endpoint presets exist cleanly', () => {
+  assert.equal(MODEL_CATALOG['nemotron-3.5-super'].modelId, 'nvidia/nemotron-3.5-super-vl:free');
+  assert.equal(MODEL_CATALOG['nemotron-3.5-super'].tier, 'free');
+  assert.equal(MODEL_CATALOG['nemotron-3.5-lightning'].modelId, 'nvidia/nemotron-3.5-lightning:free');
+  assert.equal(MODEL_CATALOG['nemotron-nano-reasoning'].modelId, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
+  assert.equal(MODEL_CATALOG['gemma-26b'].modelId, 'google/gemma-4-26b-a4b-it:free');
+  assert.equal(MODEL_CATALOG['ernie-5.5-flash'].modelId, 'baidu/ernie-5.5-flash-preview:free');
+  assert.equal(MODEL_CATALOG['deepseek-v4.1-flash'].modelId, 'deepseek/deepseek-v4.1-flash-1017');
+  assert.equal(MODEL_CATALOG['deepseek-v4.1-flash'].tier, 'pro');
+
+  assert.equal(CUSTOM_ENDPOINT_PRESETS.nvidia_nim.baseUrl, 'https://integrate.api.nvidia.com/v1');
+  assert.equal(CUSTOM_ENDPOINT_PRESETS.nvidia_nim.defaultModelId, 'deepseek-ai/deepseek-r1');
+  assert.equal(CUSTOM_ENDPOINT_PRESETS.nvidia_nim.isPaid, false);
+  assert.equal(CUSTOM_ENDPOINT_PRESETS.github_models.baseUrl, 'https://models.inference.ai.azure.com');
+  assert.equal(CUSTOM_ENDPOINT_PRESETS.github_models.defaultModelId, 'DeepSeek-R1');
+  assert.equal(CUSTOM_ENDPOINT_PRESETS.deepseek_direct.isPaid, true);
+});
+
+test('CustomOpenAiProvider: 404 /models falls back to /chat/completions probe, streams SSE, and enforces local_only loopback', async () => {
+  let calledUrls = [];
+  globalThis.fetch = async (url, init) => {
+    const target = String(url);
+    calledUrls.push(`${init?.method || 'GET'} ${target}`);
+    if (target.endsWith('/models')) {
+      return jsonResponse({ error: { message: 'Not Found' } }, 404);
+    }
+    const bodyText = String(init?.body || '');
+    if (bodyText.includes('"stream":true')) {
+      const sse = [
+        'data: {"choices":[{"delta":{"content":"<think>Step 1</think>"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"DeepSeek Answer"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    return jsonResponse({
+      model: 'DeepSeek-R1',
+      choices: [{ message: { content: 'OK' } }],
+      usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+    });
+  };
+
+  const custom = new CustomOpenAiProvider({
+    baseUrl: 'https://models.inference.ai.azure.com',
+    apiKey: 'github_pat_test',
+    modelId: 'DeepSeek-R1',
+  });
+
+  const probe = await custom.testConnection();
+  assert.equal(probe.ok, true);
+  assert.deepEqual(probe.models, ['DeepSeek-R1']);
+  assert.ok(calledUrls.some((u) => u === 'GET https://models.inference.ai.azure.com/models'));
+  assert.ok(calledUrls.some((u) => u === 'POST https://models.inference.ai.azure.com/chat/completions'));
+
+  const chunks = [];
+  const res = await custom.complete({
+    model: 'DeepSeek-R1',
+    messages: [{ role: 'user', content: 'Say hi' }],
+    onDelta: (d) => chunks.push(d),
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.content, '<think>Step 1</think>DeepSeek Answer');
+  assert.deepEqual(chunks, ['<think>Step 1</think>', 'DeepSeek Answer']);
+
+  // local_only enforcement via FastApiManager rejects remote custom URLs without fetching
+  let remoteFetched = false;
+  globalThis.fetch = async () => {
+    remoteFetched = true;
+    return jsonResponse({});
+  };
+  const api = new FastApiManager();
+  api.updateCustomProvider({
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    apiKey: 'nvapi-test',
+    modelId: 'deepseek-ai/deepseek-r1',
+  });
+  const blockedLocal = await api.queryModel({
+    modelKey: 'custom',
+    prompt: 'Leak check',
+    routingPolicy: 'local_only',
+  });
+  assert.equal(blockedLocal.ok, false);
+  assert.equal(remoteFetched, false);
+  assert.match(blockedLocal.error || '', /Local only mode blocks remote endpoint/i);
+});
+
+test('OllamaProvider.pullModel: pulls on loopback /api/pull and blocks remote URLs when requireLoopback is true', async () => {
+  let pulledBody = null;
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), 'http://127.0.0.1:11434/api/pull');
+    assert.equal(init?.redirect, 'manual');
+    pulledBody = JSON.parse(String(init?.body || '{}'));
+    return jsonResponse({ status: 'success' });
+  };
+
+  const provider = new OllamaProvider();
+  const okPull = await provider.pullModel('deepseek-r1:7b', 'http://127.0.0.1:11434', true);
+  assert.equal(okPull.ok, true);
+  assert.equal(pulledBody?.name, 'deepseek-r1:7b');
+  assert.equal(pulledBody?.stream, false);
+
+  const remoteBlocked = await provider.pullModel('deepseek-r1:7b', 'http://192.168.1.50:11434', true);
+  assert.equal(remoteBlocked.ok, false);
+  assert.match(remoteBlocked.error || '', /loopback/i);
+});
+
+test('parseMarkdown parses closed and streaming unclosed <think> blocks for DeepSeek-R1', () => {
+  const closed = parseMarkdown('<think>\nFirst evaluate constraint A.\n</think>\n\n**Final answer**: 42');
+  assert.equal(closed[0].type, 'think');
+  assert.equal(closed[0].unclosed, false);
+  assert.match(closed[0].content, /constraint A/);
+  assert.equal(closed[1].type, 'paragraph');
+
+  const streaming = parseMarkdown('<think>Working through step 1...');
+  assert.equal(streaming[0].type, 'think');
+  assert.equal(streaming[0].unclosed, true);
+  assert.match(streaming[0].content, /step 1/);
 });
