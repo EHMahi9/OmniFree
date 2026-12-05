@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { CUSTOM_ENDPOINT_PRESETS } from '../../../../shared/models';
 import type {
   BillingStatus,
+  CustomProviderPresetId,
   ModelAvailabilityInfo,
   OllamaStatus,
   ProviderId,
@@ -44,6 +46,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [groqKey, setGroqKey] = useState('');
   const [openrouterKey, setOpenrouterKey] = useState('');
+  const [customKey, setCustomKey] = useState('');
+  const [customPreset, setCustomPreset] = useState<CustomProviderPresetId>(settings.customProviderPreset || 'nvidia_nim');
+  const [customBaseUrl, setCustomBaseUrl] = useState(settings.customBaseUrl ?? 'https://integrate.api.nvidia.com/v1');
+  const [customModelId, setCustomModelId] = useState(settings.customModelId ?? 'deepseek-ai/deepseek-r1');
+  const [customIsPaid, setCustomIsPaid] = useState(Boolean(settings.customIsPaid));
+  const [pullingModel, setPullingModel] = useState<string | null>(null);
   const [ollamaUrl, setOllamaUrl] = useState(settings.ollamaBaseUrl || 'http://127.0.0.1:11434');
   const [capInput, setCapInput] = useState(String(settings.monthlyCloudCapUsd ?? 5));
   const [licenseInput, setLicenseInput] = useState('');
@@ -68,7 +76,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     setOllamaUrl(settings.ollamaBaseUrl || 'http://127.0.0.1:11434');
     setCapInput(String(settings.monthlyCloudCapUsd ?? 5));
-  }, [settings.ollamaBaseUrl, settings.monthlyCloudCapUsd]);
+    setCustomPreset(settings.customProviderPreset || 'nvidia_nim');
+    setCustomBaseUrl(settings.customBaseUrl ?? 'https://integrate.api.nvidia.com/v1');
+    setCustomModelId(settings.customModelId ?? 'deepseek-ai/deepseek-r1');
+    setCustomIsPaid(Boolean(settings.customIsPaid));
+  }, [
+    settings.ollamaBaseUrl,
+    settings.monthlyCloudCapUsd,
+    settings.customProviderPreset,
+    settings.customBaseUrl,
+    settings.customModelId,
+    settings.customIsPaid,
+  ]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -86,7 +105,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     window.electronAPI?.billingGetStatus?.().then((st) => st && setBillingStatus(st)).catch(() => {});
     window.electronAPI?.modelsGetAvailability?.().then((rows) => Array.isArray(rows) && setAvailability(rows)).catch(() => {});
     window.electronAPI?.getAntigravityBridgeStatus?.().then((st) => setLegacyBridgeEnabled(Boolean(st?.status?.legacyDomEnabled))).catch(() => {});
-  }, [isOpen, settings.groqApiKeyConfigured, settings.openrouterApiKeyConfigured]);
+  }, [isOpen, settings.groqApiKeyConfigured, settings.openrouterApiKeyConfigured, settings.customApiKeyConfigured]);
 
   if (!isOpen) return null;
 
@@ -94,13 +113,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const payload: Partial<UniversalAppSettings> = {};
     if (groqKey.trim()) payload.groqApiKey = groqKey.trim();
     if (openrouterKey.trim()) payload.openrouterApiKey = openrouterKey.trim();
-    if (!payload.groqApiKey && !payload.openrouterApiKey) {
+    if (customKey.trim()) payload.customApiKey = customKey.trim();
+    if (!payload.groqApiKey && !payload.openrouterApiKey && !payload.customApiKey) {
       setStatusNotice('Enter a key above or click Clear next to a configured provider.');
       return;
     }
     const saved = await onUpdateSettings(payload);
     setGroqKey('');
     setOpenrouterKey('');
+    setCustomKey('');
     const st = (saved && typeof saved === 'object' ? saved.secretStorageStatus : undefined) ?? settings.secretStorageStatus;
     setStatusNotice(
       st?.warning ?? (st?.persistent ? 'API key(s) encrypted and saved via OS keyring.' : 'API key(s) held in memory for this session only.')
@@ -109,24 +130,78 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (Array.isArray(rows)) setAvailability(rows);
   };
 
-  const handleClearKey = async (provider: 'groq' | 'openrouter') => {
-    await onUpdateSettings(provider === 'groq' ? { groqApiKey: '' } : { openrouterApiKey: '' });
+  const handleClearKey = async (provider: 'groq' | 'openrouter' | 'custom') => {
+    await onUpdateSettings(
+      provider === 'groq'
+        ? { groqApiKey: '' }
+        : provider === 'openrouter'
+          ? { openrouterApiKey: '' }
+          : { customApiKey: '' }
+    );
     if (provider === 'groq') setGroqKey('');
-    else setOpenrouterKey('');
-    setStatusNotice(`${provider === 'groq' ? 'Groq' : 'OpenRouter'} API key cleared.`);
+    else if (provider === 'openrouter') setOpenrouterKey('');
+    else setCustomKey('');
+    const label = provider === 'groq' ? 'Groq' : provider === 'openrouter' ? 'OpenRouter' : 'Custom endpoint';
+    setStatusNotice(`${label} API key cleared.`);
+    const rows = await window.electronAPI?.modelsGetAvailability?.();
+    if (Array.isArray(rows)) setAvailability(rows);
+  };
+
+  const handleSaveCustomEndpoint = async () => {
+    const payload: Partial<UniversalAppSettings> = {
+      customProviderPreset: customPreset,
+      customBaseUrl: customBaseUrl.trim(),
+      customModelId: customModelId.trim(),
+      customIsPaid,
+    };
+    if (customKey.trim()) payload.customApiKey = customKey.trim();
+    await onUpdateSettings(payload);
+    setCustomKey('');
+    setStatusNotice(`Saved custom endpoint (${customModelId.trim() || 'no model ID set'}).`);
+    const rows = await window.electronAPI?.modelsGetAvailability?.();
+    if (Array.isArray(rows)) setAvailability(rows);
+  };
+
+  const handlePullOllamaModel = async (modelTag: string) => {
+    setPullingModel(modelTag);
+    setStatusNotice(`Pulling ${modelTag} via local Ollama daemon (first download can take a few minutes)...`);
+    try {
+      const res = await window.electronAPI?.ollamaPullModel?.(modelTag, ollamaUrl.trim());
+      if (res?.ok) {
+        await onRefreshOllama?.(ollamaUrl.trim());
+        setStatusNotice(`Ollama pulled ${modelTag} and selected it as your preferred local model.`);
+      } else {
+        setStatusNotice(`Ollama pull failed: ${res?.error || 'Ensure Ollama is running locally (ollama serve).'}`);
+      }
+    } finally {
+      setPullingModel(null);
+    }
   };
 
   const handleTestProvider = async (provider: RuntimeProvider) => {
     setTesting(provider);
     setStatusNotice(`Checking ${provider}...`);
     try {
-      const key = provider === 'groq' ? groqKey.trim() : provider === 'openrouter' ? openrouterKey.trim() : undefined;
-      const base = provider === 'ollama' ? ollamaUrl.trim() : undefined;
+      const key =
+        provider === 'groq'
+          ? groqKey.trim()
+          : provider === 'openrouter'
+            ? openrouterKey.trim()
+            : provider === 'custom'
+              ? customKey.trim()
+              : undefined;
+      const base =
+        provider === 'ollama'
+          ? ollamaUrl.trim()
+          : provider === 'custom'
+            ? customBaseUrl.trim()
+            : undefined;
+      const modelId = provider === 'custom' ? customModelId.trim() : undefined;
       if (provider === 'ollama') {
         await onUpdateSettings({ ollamaBaseUrl: base });
         await onRefreshOllama?.(base);
       }
-      const res = await window.electronAPI?.settingsTestProvider?.(provider, key || undefined, base);
+      const res = await window.electronAPI?.settingsTestProvider?.(provider, key || undefined, base, modelId);
       if (res?.ok) {
         setStatusNotice(`${provider} connected (${res.models.length} model(s) listed).`);
       } else {
@@ -136,6 +211,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         groqKey: groqKey.trim() || undefined,
         openrouterKey: openrouterKey.trim() || undefined,
         ollamaBaseUrl: ollamaUrl.trim() || undefined,
+        customApiKey: customKey.trim() || undefined,
+        customBaseUrl: customBaseUrl.trim() || undefined,
+        customModelId: customModelId.trim() || undefined,
       });
       if (Array.isArray(rows)) setAvailability(rows);
     } finally {
@@ -323,6 +401,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </select>
                   </label>
                 )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '12px', color: 'var(--omni-text-muted)' }}>Quick DeepSeek-R1 local pull:</span>
+                  {(['deepseek-r1:1.5b', 'deepseek-r1:7b'] as const).map((tag) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      disabled={Boolean(pullingModel)}
+                      onClick={() => void handlePullOllamaModel(tag)}
+                      style={{
+                        padding: '5px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--omni-border)',
+                        background: 'var(--omni-surface)',
+                        color: 'var(--omni-text)',
+                        fontSize: '12px',
+                        fontFamily: 'var(--omni-font-mono)',
+                        cursor: pullingModel ? 'wait' : 'pointer',
+                      }}
+                    >
+                      {pullingModel === tag ? `Pulling ${tag}...` : `Pull ${tag}`}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Cloud Keys */}
@@ -460,6 +561,150 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>Est. spent: ${(settings.monthlyCloudSpendUsd ?? 0).toFixed(3)}</span>
                   </div>
                 </div>
+              </div>
+
+              {/* DeepSeek & Custom OpenAI-Compatible Endpoint */}
+              <div style={{ padding: '14px', borderRadius: '8px', border: '1px solid var(--omni-border)', background: 'var(--omni-bg)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: '14px' }}>DeepSeek &amp; Custom OpenAI Endpoint</strong>
+                  <span style={{ fontSize: '12px', color: settings.customApiKeyConfigured ? 'var(--omni-success)' : 'var(--omni-text-muted)' }}>
+                    {settings.customApiKeyConfigured ? `Key set (${settings.customApiKeyMask || 'Configured'})` : 'Optional free key'}
+                  </span>
+                </div>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px', color: 'var(--omni-text-muted)' }}>
+                  Endpoint Preset
+                  <select
+                    aria-label="Custom endpoint preset"
+                    value={customPreset}
+                    onChange={(e) => {
+                      const nextId = e.target.value as CustomProviderPresetId;
+                      const preset = CUSTOM_ENDPOINT_PRESETS[nextId];
+                      setCustomPreset(nextId);
+                      setCustomBaseUrl(preset.baseUrl);
+                      setCustomModelId(preset.defaultModelId);
+                      setCustomIsPaid(preset.isPaid);
+                    }}
+                    style={{
+                      padding: '7px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-text)',
+                      fontSize: '13px',
+                    }}
+                  >
+                    {Object.values(CUSTOM_ENDPOINT_PRESETS).map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div style={{ fontSize: '12px', color: 'var(--omni-text-muted)' }}>
+                  {CUSTOM_ENDPOINT_PRESETS[customPreset]?.notes}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <input
+                    type="text"
+                    aria-label="Custom Base URL"
+                    placeholder="https://integrate.api.nvidia.com/v1"
+                    value={customBaseUrl}
+                    onChange={(e) => setCustomBaseUrl(e.target.value)}
+                    style={{
+                      padding: '7px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-text)',
+                      fontFamily: 'var(--omni-font-mono)',
+                      fontSize: '12.5px',
+                    }}
+                  />
+                  <input
+                    type="text"
+                    aria-label="Custom Model ID"
+                    placeholder="deepseek-ai/deepseek-r1"
+                    value={customModelId}
+                    onChange={(e) => setCustomModelId(e.target.value)}
+                    style={{
+                      padding: '7px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-text)',
+                      fontFamily: 'var(--omni-font-mono)',
+                      fontSize: '12.5px',
+                    }}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '13px' }}>
+                  <span>Endpoint API Key {settings.customApiKeyConfigured ? `(${settings.customApiKeyMask || 'Configured'})` : '(None)'}</span>
+                  {settings.customApiKeyConfigured && (
+                    <button type="button" onClick={() => void handleClearKey('custom')} style={{ background: 'transparent', border: 'none', color: 'var(--omni-danger)', cursor: 'pointer', fontSize: '12px' }}>
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <input
+                    type="password"
+                    aria-label="Custom endpoint API key"
+                    placeholder={settings.customApiKeyConfigured ? 'Enter new key to replace...' : 'nvapi-... or github_pat_...'}
+                    value={customKey}
+                    onChange={(e) => setCustomKey(e.target.value)}
+                    style={{
+                      flex: 1,
+                      minWidth: '200px',
+                      padding: '7px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-text)',
+                      fontFamily: 'var(--omni-font-mono)',
+                      fontSize: '13px',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={testing === 'custom'}
+                    onClick={() => void handleTestProvider('custom')}
+                    style={{
+                      padding: '7px 12px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-text)',
+                      fontSize: '13px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {testing === 'custom' ? 'Testing...' : 'Test'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveCustomEndpoint()}
+                    style={{
+                      padding: '7px 12px',
+                      borderRadius: '6px',
+                      border: 'none',
+                      background: 'var(--omni-accent-strong)',
+                      color: '#FFFFFF',
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Save Endpoint
+                  </button>
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--omni-text-muted)', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={customIsPaid}
+                    onChange={(e) => setCustomIsPaid(e.target.checked)}
+                  />
+                  Paid metered endpoint (blocked when Routing Policy is Free cloud allowed or Local only)
+                </label>
               </div>
 
               {/* Health & Available Models */}

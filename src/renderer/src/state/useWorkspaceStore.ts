@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_COUNCIL_MEMBERS,
   MODEL_CATALOG,
+  isCustomEngine,
   isFree,
   isLoopbackOllamaUrl,
   isOllamaEngine,
@@ -736,11 +737,19 @@ export function useWorkspaceStore(options: {
   };
 
   const ollamaIsLoopback = isLoopbackOllamaUrl(settings.ollamaBaseUrl);
+  const customIsLoopback = isLoopbackOllamaUrl(settings.customBaseUrl);
 
   const destinationLabel = (() => {
     if (isOllamaEngine(selectedEngine)) {
       const tag = selectedEngine.startsWith('ollama:') ? selectedEngine.slice('ollama:'.length) : (settings.ollamaModel || ollamaStatus.models[0]?.id || 'local');
       return ollamaIsLoopback ? `Local · Ollama ${tag}` : `Remote Ollama · ${tag}`;
+    }
+    if (isCustomEngine(selectedEngine)) {
+      const modelId = (settings.customModelId || '').trim() || 'custom-model';
+      if (customIsLoopback) {
+        return `Local Custom · ${modelId}`;
+      }
+      return `${settings.customIsPaid ? 'Custom Paid' : 'Custom Free'} · ${modelId}`;
     }
     if (selectedEngine === 'council_pro') {
       if (routingPolicy === 'local_only') {

@@ -240,7 +240,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               2. Connect a provider
             </div>
             <p style={{ fontSize: '13px', color: 'var(--omni-text-muted)', lineHeight: 1.5 }}>
-              Use a free Groq or OpenRouter key stored encrypted via OS keyring.
+              Use a free Groq or OpenRouter key stored encrypted via OS keyring. For free DeepSeek-R1 (NVIDIA NIM / GitHub Models), open Models &amp; Settings after setup.
             </p>
             <select
               aria-label="Cloud provider"

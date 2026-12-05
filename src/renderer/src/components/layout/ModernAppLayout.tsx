@@ -385,6 +385,12 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
           onSelectAttachments={() => void store.handleSelectAttachments()}
           onRemoveAttachment={(p) => store.setAttachedPaths((prev) => prev.filter((item) => item !== p))}
           destinationLabel={store.destinationLabel}
+          customEndpoint={{
+            baseUrl: store.settings.customBaseUrl,
+            modelId: store.settings.customModelId,
+            isPaid: store.settings.customIsPaid,
+            apiKeyConfigured: store.settings.customApiKeyConfigured,
+          }}
           draftPrompt={store.draftPrompt}
           onDraftPromptConsumed={() => store.setDraftPrompt('')}
           onRequestCouncilPaywall={() => store.setPaywallOpen(true)}

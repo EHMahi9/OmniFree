@@ -135,6 +135,47 @@ const CodeBlockView: React.FC<{ lang: string; code: string; unclosed?: boolean }
 };
 
 const BlockView: React.FC<{ block: MarkdownBlock; compact?: boolean }> = ({ block, compact }) => {
+  if (block.type === 'think') {
+    return (
+      <details
+        open={Boolean(block.unclosed)}
+        style={{
+          margin: '8px 0 12px 0',
+          padding: '8px 12px',
+          borderRadius: '8px',
+          border: '1px solid var(--omni-border-subtle)',
+          borderLeft: '3px solid var(--omni-accent-border)',
+          background: 'var(--omni-surface)',
+          color: 'var(--omni-text-muted)',
+        }}
+      >
+        <summary
+          style={{
+            cursor: 'pointer',
+            fontSize: '12.5px',
+            fontWeight: 600,
+            color: 'var(--omni-text-secondary)',
+            userSelect: 'none',
+          }}
+        >
+          {block.unclosed ? 'Reasoning trace (streaming...)' : 'Reasoning trace'}
+        </summary>
+        <div
+          style={{
+            marginTop: '8px',
+            paddingTop: '8px',
+            borderTop: '1px solid var(--omni-border-subtle)',
+            fontSize: compact ? '12.5px' : '13px',
+            lineHeight: 1.55,
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+          }}
+        >
+          {block.content}
+        </div>
+      </details>
+    );
+  }
   if (block.type === 'code') {
     return <CodeBlockView lang={block.lang} code={block.code} unclosed={block.unclosed} />;
   }

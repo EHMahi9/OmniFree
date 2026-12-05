@@ -3,7 +3,9 @@ import {
   DEFAULT_COUNCIL_MEMBERS,
   MODEL_CATALOG,
   MODEL_KEYS,
+  isCustomEngine,
   isFree,
+  isLoopbackOllamaUrl,
   isOllamaEngine,
   isPolicyAllowed,
   resolveModelKey,
@@ -55,6 +57,12 @@ interface ModernComposerProps {
   onSelectAttachments?: () => void;
   onRemoveAttachment?: (filePath: string) => void;
   destinationLabel?: string;
+  customEndpoint?: {
+    baseUrl?: string;
+    modelId?: string;
+    isPaid?: boolean;
+    apiKeyConfigured?: boolean;
+  };
   draftPrompt?: string;
   onDraftPromptConsumed?: () => void;
   onRequestCouncilPaywall?: () => void;
@@ -80,6 +88,7 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
   onSelectAttachments,
   onRemoveAttachment,
   destinationLabel,
+  customEndpoint,
   draftPrompt,
   onDraftPromptConsumed,
   onRequestCouncilPaywall,
@@ -144,7 +153,7 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
     (billingStatus?.creditsRemaining ?? 0) > 0;
 
   const isEngineLocked = (engine: OmniEngine): boolean => {
-    if (hasCouncilAccess || isOllamaEngine(engine)) return false;
+    if (hasCouncilAccess || isOllamaEngine(engine) || isCustomEngine(engine)) return false;
     if (engine === 'council_pro') return true;
     const resolved = resolveModelKey(engine);
     return Boolean(resolved && !isFree(resolved));
@@ -182,6 +191,24 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
       });
     }
 
+    // Custom OpenAI-Compatible Endpoint (DeepSeek-R1 via NVIDIA NIM / GitHub Models / Official DeepSeek / LM Studio)
+    const customModel = (customEndpoint?.modelId || '').trim() || 'deepseek-ai/deepseek-r1';
+    const customLoopback = isLoopbackOllamaUrl(customEndpoint?.baseUrl);
+    const customPaid = Boolean(customEndpoint?.isPaid);
+    const customAllowed =
+      (customLoopback || routingPolicy !== 'local_only') &&
+      (!customPaid || routingPolicy !== 'free_cloud');
+    entries.push({
+      id: 'custom',
+      label: `Custom: ${customModel}`,
+      subtitle: customEndpoint?.apiKeyConfigured
+        ? `${customLoopback ? 'Local custom host' : 'OpenAI-compatible endpoint'} (${customEndpoint.baseUrl || 'configured'})`
+        : 'Set free NVIDIA NIM / GitHub Models DeepSeek-R1 key in Models & Settings',
+      badge: `${customLoopback ? 'LOCAL' : customPaid ? 'PAID BYOK' : 'FREE BYOK'} · Custom`,
+      locked: false,
+      allowedByPolicy: customAllowed,
+    });
+
     // Cloud models
     for (const key of MODEL_KEYS) {
       const m = MODEL_CATALOG[key];
@@ -218,7 +245,7 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
         item.subtitle.toLowerCase().includes(q) ||
         item.badge.toLowerCase().includes(q)
     );
-  }, [ollamaStatus, routingPolicy, hasCouncilAccess, pickerSearch]);
+  }, [ollamaStatus, customEndpoint?.baseUrl, customEndpoint?.modelId, customEndpoint?.isPaid, customEndpoint?.apiKeyConfigured, routingPolicy, hasCouncilAccess, pickerSearch]);
 
   const handleSelectEntry = (entry: PickerEntry) => {
     if (!entry.allowedByPolicy) return;
