@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, Menu } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { pathToFileURL } from 'url';
@@ -802,12 +802,17 @@ function createWindow(): void {
   logMain(`Preload path: ${preloadPath} (exists: ${fs.existsSync(preloadPath)})`);
   logMain(`HTML path: ${htmlPath} (exists: ${fs.existsSync(htmlPath)})`);
 
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+  }
+
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 1024,
     minHeight: 700,
-    backgroundColor: '#0a0d12',
+    autoHideMenuBar: true,
+    backgroundColor: '#0E131B',
     title: 'OmniFree · Autonomous Multi-AI Council (by Mahi)',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     show: true,
@@ -818,6 +823,7 @@ function createWindow(): void {
       sandbox: true,
     },
   });
+  mainWindow.setMenuBarVisibility(false);
 
   const devUrl = isDev ? process.env.VITE_DEV_SERVER_URL : undefined;
   const rendererUrl = devUrl ? new URL(devUrl).href : pathToFileURL(htmlPath).href;
