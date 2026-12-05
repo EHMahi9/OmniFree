@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Folder, PanelLeftClose, Plus, Settings } from 'lucide-react';
 import { OmniFreeLogo } from '../brand/OmniFreeLogo';
 import { CreatorSignature } from '../brand/CreatorSignature';
 import type { ProviderId, ProviderState, UniversalAppSettings, WorkspaceProjectSummary } from '../../../../shared/types';
@@ -76,19 +77,22 @@ export const ModernSidebar: React.FC<ModernSidebarProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          aria-label="Expand sidebar"
-          title="Expand Sidebar"
+          aria-label="Expand OmniFree sidebar"
+          title="OmniFree — Expand Sidebar"
           style={{
-            background: 'transparent',
-            border: '1px solid var(--omni-border)',
-            color: 'var(--omni-text-muted)',
-            fontSize: '14px',
+            width: '38px',
+            height: '38px',
+            background: 'var(--omni-accent-bg)',
+            border: '1px solid var(--omni-accent-border)',
+            borderRadius: '10px',
             cursor: 'pointer',
-            padding: '6px 8px',
-            borderRadius: '6px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 0,
           }}
         >
-          {'>'}
+          <OmniFreeLogo size={24} showLockup={false} />
         </button>
 
         <button
@@ -103,14 +107,13 @@ export const ModernSidebar: React.FC<ModernSidebarProps> = ({
             background: 'var(--omni-accent-strong)',
             border: 'none',
             color: '#FFFFFF',
-            fontSize: '18px',
             cursor: 'pointer',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
-          +
+          <Plus size={18} />
         </button>
 
         {onOpenProject && (
@@ -126,12 +129,13 @@ export const ModernSidebar: React.FC<ModernSidebarProps> = ({
               background: projectSummary ? 'var(--omni-accent-bg)' : 'transparent',
               border: '1px solid var(--omni-border)',
               color: projectSummary ? 'var(--omni-accent)' : 'var(--omni-text-muted)',
-              fontSize: '12px',
-              fontWeight: 700,
               cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
             }}
           >
-            Dir
+            <Folder size={17} />
           </button>
         )}
 
@@ -140,7 +144,7 @@ export const ModernSidebar: React.FC<ModernSidebarProps> = ({
             type="button"
             onClick={onOpenSettings}
             aria-label="Settings"
-            title="Settings"
+            title="Models & Settings"
             style={{
               width: '36px',
               height: '36px',
@@ -148,12 +152,13 @@ export const ModernSidebar: React.FC<ModernSidebarProps> = ({
               background: 'transparent',
               border: '1px solid var(--omni-border)',
               color: 'var(--omni-text-muted)',
-              fontSize: '12px',
-              fontWeight: 600,
               cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
             }}
           >
-            Set
+            <Settings size={17} />
           </button>
         </div>
       </aside>
@@ -194,13 +199,15 @@ export const ModernSidebar: React.FC<ModernSidebarProps> = ({
             background: 'transparent',
             border: '1px solid var(--omni-border)',
             color: 'var(--omni-text-muted)',
-            fontSize: '13px',
             cursor: 'pointer',
-            padding: '4px 8px',
+            padding: '5px',
             borderRadius: '6px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
           }}
         >
-          {'<'}
+          <PanelLeftClose size={16} />
         </button>
       </div>
 

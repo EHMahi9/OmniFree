@@ -1,4 +1,6 @@
 import React, { useEffect, useRef } from 'react';
+import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { OmniFreeLogo } from '../brand/OmniFreeLogo';
 import { ModernSidebar } from '../sidebar/ModernSidebar';
 import { MasterAnswerCard } from '../chat/MasterAnswerCard';
 import { ModernComposer } from '../chat/ModernComposer';
@@ -160,18 +162,27 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
               type="button"
               onClick={() => store.setIsSidebarCollapsed((prev) => !prev)}
               aria-label={store.isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              title={store.isSidebarCollapsed ? 'Expand Sidebar' : 'Collapse Sidebar'}
               style={{
                 background: 'transparent',
                 border: '1px solid var(--omni-border)',
                 color: 'var(--omni-text-muted)',
                 borderRadius: '6px',
-                padding: '4px 9px',
-                fontSize: '13px',
+                padding: '5px',
                 cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
               }}
             >
-              {store.isSidebarCollapsed ? '|>' : '<|'}
+              {store.isSidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
             </button>
+            {store.isSidebarCollapsed && (
+              <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0, paddingRight: '4px', borderRight: '1px solid var(--omni-border-subtle)' }}>
+                <OmniFreeLogo size={18} showLockup={true} />
+              </div>
+            )}
             <span
               style={{
                 fontSize: '14px',
