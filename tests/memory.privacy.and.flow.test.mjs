@@ -649,3 +649,93 @@ test('Memory opt-out, independent Custom Instructions, dual budget cap, restart 
   assert.equal(snap.customInstructions.enabled, true);
   assert.ok(snap.memories.some((m) => m.content.includes('BANGLA_CANARY_5512')));
 });
+
+test('Self-referential profile retrieval & importPack enforce visibility, credentials, and route isolation', () => {
+  const dataDir = tempDir('omnifree-profile-pack-');
+  const store = new MemoryStore(dataDir);
+  const fakeKey = ['gsk', '_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456'].join('');
+
+  // 1. Default force_local_only clamps imported all_routes items to local_only & skips credentials
+  const forcedImport = store.importPack(
+    {
+      customInstructions: {
+        enabled: true,
+        aboutUser: 'User builds full-stack TypeScript & FastAPI systems.',
+        responseStyle: 'Concise engineering guidance.',
+        visibility: 'all_routes',
+      },
+      memories: [
+        {
+          id: 'mem-public-stack',
+          title: 'Portfolio & Skills Summary',
+          content: 'PUBLIC_PROFILE_MARKER TypeScript, React, Next.js, FastAPI developer.',
+          scope: 'global',
+          visibility: 'all_routes',
+          tags: ['portfolio', 'skills', 'mahi'],
+        },
+        {
+          id: 'mem-bad-cred',
+          title: 'Leaked Key',
+          content: `secret=${fakeKey}`,
+          scope: 'global',
+          visibility: 'local_only',
+        },
+      ],
+    },
+    { visibilityMode: 'force_local_only' }
+  );
+  assert.equal(forcedImport.importedCount, 1);
+  assert.equal(forcedImport.skippedCount, 1);
+  assert.equal(store.getSnapshot().customInstructions.visibility, 'local_only');
+  assert.equal(store.getSnapshot().memories[0].visibility, 'local_only');
+
+  // 2. Explicit preserve retains all_routes only on intentionally opted-in items, never PII local_only items
+  const preservedImport = store.importPack(
+    {
+      customInstructions: {
+        enabled: true,
+        aboutUser: 'User builds full-stack TypeScript & FastAPI systems.',
+        responseStyle: 'Concise engineering guidance.',
+        visibility: 'all_routes',
+      },
+      memories: [
+        {
+          id: 'mem-public-stack',
+          title: 'Portfolio & Skills Summary',
+          content: 'PUBLIC_PROFILE_MARKER TypeScript, React, Next.js, FastAPI developer.',
+          scope: 'global',
+          visibility: 'all_routes',
+          tags: ['portfolio', 'skills', 'mahi'],
+        },
+        {
+          id: 'mem-private-id',
+          title: 'Private Student ID',
+          content: 'PRIVATE_PII_MARKER ID=000-00-001',
+          scope: 'global',
+          visibility: 'local_only',
+          tags: ['mahi', 'resume', 'private'],
+        },
+      ],
+    },
+    { visibilityMode: 'preserve' }
+  );
+  assert.equal(preservedImport.importedCount, 2);
+
+  // Self-referential English & Bangla queries expand cleanly to portfolio/skills without naming "Mahi"
+  const selCloud = store.selectForPrompt({
+    query: 'Write a short cover letter about me',
+    externalDestination: true,
+    memoryEnabled: true,
+  });
+  assert.equal(selCloud.customInstructionsActive, true);
+  assert.ok(selCloud.referenceContextBlock.includes('PUBLIC_PROFILE_MARKER'));
+  assert.equal(selCloud.referenceContextBlock.includes('PRIVATE_PII_MARKER'), false);
+
+  const selBanglaLocal = store.selectForPrompt({
+    query: 'আমার সম্পর্কে সংক্ষেপে বলো',
+    externalDestination: false,
+    memoryEnabled: true,
+  });
+  assert.ok(selBanglaLocal.referenceContextBlock.includes('PUBLIC_PROFILE_MARKER'));
+  assert.ok(selBanglaLocal.referenceContextBlock.includes('PRIVATE_PII_MARKER'));
+});
