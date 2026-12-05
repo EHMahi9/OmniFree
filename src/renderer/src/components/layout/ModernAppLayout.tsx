@@ -8,6 +8,7 @@ import { ContextualInspector } from '../inspector/ContextualInspector';
 import { SettingsModal } from '../modals/SettingsModal';
 import { OnboardingModal } from '../modals/OnboardingModal';
 import { CouncilPaywallModal } from '../modals/CouncilPaywallModal';
+import { SaveToMemoryModal } from '../modals/SaveToMemoryModal';
 import { useWorkspaceStore } from '../../state/useWorkspaceStore';
 import type { OrchestratorSessionState, ProviderId } from '../../../../shared/types';
 
@@ -293,8 +294,17 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
                 onInspectCitation={store.openCitationInInspector}
                 onReviewAnswer={(t) => void store.handleReviewTurn(t)}
                 onContinueTurn={(t) => void store.handleContinueTurn(t)}
+                onContinueLocally={(t) => void store.handleContinueLocally(t)}
+                onReviewLocally={(t) => void store.handleReviewLocally(t)}
                 onOpenReviewInspector={store.openReviewInInspector}
                 onSaveArtifact={(t, idx) => void store.handleSaveArtifactFromTurn(t, idx)}
+                onSaveToMemory={(draft) =>
+                  store.openSaveToMemoryModal({
+                    ...draft,
+                    scope: store.projectSummary ? 'project' : 'global',
+                    projectPath: store.projectSummary?.rootPath,
+                  })
+                }
               />
             ))
           )}
@@ -332,9 +342,14 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
           onResponseLengthChange={store.setResponseLength}
           ollamaStatus={store.ollamaStatus}
           projectSummary={store.projectSummary}
+          activeSessionProjectPath={store.activeSession?.projectPath}
+          onLinkSessionToActiveProject={() => void store.handleLinkSessionToActiveProject()}
           includeProjectSearch={store.includeProjectSearch}
           onToggleIncludeProjectSearch={store.setIncludeProjectSearch}
+          useMemory={store.useMemory}
+          onToggleUseMemory={store.setUseMemory}
           outboundPreview={store.outboundPreview}
+          previewStaleNotice={store.previewStaleNotice}
           onPreviewContext={(q) => store.refreshOutboundPreview(q)}
           attachedPaths={store.attachedPaths}
           onSelectAttachments={() => void store.handleSelectAttachments()}
@@ -372,6 +387,13 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
         onExportArtifact={store.handleExportArtifact}
         reviewTurn={reviewTurn}
         activityLogs={store.activityLogs}
+        memories={store.memorySnapshot.memories}
+        memoryEnabled={store.settings.memoryEnabled !== false}
+        onToggleMemoryEnabled={(enabled) => void store.handleUpdateSettings({ memoryEnabled: enabled })}
+        onOpenMemoryModal={store.openSaveToMemoryModal}
+        onToggleMemoryItem={store.handleToggleMemoryItem}
+        onDeleteMemoryItem={store.handleDeleteMemoryItem}
+        onRelinkProject={store.handleRelinkMemoryProject}
       />
 
       {/* Modals */}
@@ -390,6 +412,12 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
         initialTab={store.settingsInitialTab}
         onClose={() => store.setSettingsOpen(false)}
         settings={store.settings}
+        customInstructions={store.memorySnapshot.customInstructions}
+        onSaveCustomInstructions={store.handleSaveCustomInstructions}
+        onOpenMemoryInspector={() => {
+          store.setInspectorTab('memory');
+          store.setInspectorOpen(true);
+        }}
         ollamaStatus={store.ollamaStatus}
         onRefreshOllama={store.refreshOllama}
         onUpdateSettings={store.handleUpdateSettings}
@@ -397,6 +425,15 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
         onClearSession={onClearSession}
         onBillingUpdated={(st) => store.setBillingStatus(st)}
         onOpenOnboarding={() => store.setOnboardingOpen(true)}
+      />
+
+      <SaveToMemoryModal
+        isOpen={store.saveMemoryModalOpen}
+        initialDraft={store.saveMemoryDraft}
+        activeProjectPath={store.projectSummary?.rootPath}
+        activeProjectName={store.projectSummary?.name}
+        onClose={() => store.setSaveMemoryModalOpen(false)}
+        onSave={store.handleSaveMemoryItem}
       />
 
       <CouncilPaywallModal

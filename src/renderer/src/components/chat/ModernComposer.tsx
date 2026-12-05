@@ -19,7 +19,7 @@ import type {
   ProviderId,
   ResponseLengthMode,
   RoutingPolicy,
-  WorkspaceCitation,
+  WorkspaceContextPreviewResult,
   WorkspaceProjectSummary,
 } from '../../../../shared/types';
 
@@ -40,7 +40,11 @@ interface ModernComposerProps {
     selectedModels: Array<ProviderId | string>,
     chosenEngine: OmniEngine,
     routingPolicy: RoutingPolicy,
-    attachments: string[]
+    attachments: string[],
+    options?: {
+      useReviewedFingerprint?: boolean;
+      allowUnreviewedFallback?: boolean;
+    }
   ) => Promise<boolean> | boolean;
   disabled?: boolean;
   billingStatus?: BillingStatus;
@@ -53,9 +57,14 @@ interface ModernComposerProps {
   onResponseLengthChange?: (mode: ResponseLengthMode) => void;
   ollamaStatus?: OllamaStatus;
   projectSummary?: WorkspaceProjectSummary | null;
+  activeSessionProjectPath?: string;
+  onLinkSessionToActiveProject?: () => void;
   includeProjectSearch?: boolean;
   onToggleIncludeProjectSearch?: (enabled: boolean) => void;
-  outboundPreview?: { citations: WorkspaceCitation[]; contextPreview?: string; excludedPaths?: string[] } | null;
+  useMemory?: boolean;
+  onToggleUseMemory?: (enabled: boolean) => void;
+  outboundPreview?: WorkspaceContextPreviewResult | null;
+  previewStaleNotice?: string;
   onPreviewContext?: (queryText: string) => Promise<unknown> | void;
   attachedPaths?: string[];
   onSelectAttachments?: () => void;
@@ -86,9 +95,14 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
   onResponseLengthChange,
   ollamaStatus,
   projectSummary,
+  activeSessionProjectPath,
+  onLinkSessionToActiveProject,
   includeProjectSearch = true,
   onToggleIncludeProjectSearch,
+  useMemory = true,
+  onToggleUseMemory,
   outboundPreview,
+  previewStaleNotice,
   onPreviewContext,
   attachedPaths = [],
   onSelectAttachments,
@@ -286,7 +300,8 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
       [...DEFAULT_COUNCIL_MEMBERS],
       chosenEngine,
       routingPolicy,
-      attachedPaths
+      attachedPaths,
+      { useReviewedFingerprint: contextPreviewOpen }
     );
 
     // Keep user's draft if send fails or the provider is unavailable.
@@ -340,6 +355,9 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
     return chosenEngine;
   })();
 
+  const isUnassignedWithOpenProject = Boolean(projectSummary && !activeSessionProjectPath);
+  const isMismatchedProject = Boolean(outboundPreview?.projectMismatch);
+
   return (
     <div style={{ padding: '10px 18px 18px 18px', display: 'flex', justifyContent: 'center' }}>
       <div
@@ -355,60 +373,177 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
           position: 'relative',
         }}
       >
-        {/* Workspace Context Guard Bar */}
-        {(projectSummary || attachedPaths.length > 0) && (
+        {/* Workspace & Outbound Context Guard Bar */}
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            paddingBottom: '6px',
+            borderBottom: '1px solid var(--omni-border-subtle)',
+            fontSize: '12px',
+            color: 'var(--omni-text-muted)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            {projectSummary && !isUnassignedWithOpenProject && !isMismatchedProject && onToggleIncludeProjectSearch && (
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={includeProjectSearch}
+                  onChange={(e) => onToggleIncludeProjectSearch(e.target.checked)}
+                />
+                <span>Include project search ({projectSummary.name})</span>
+              </label>
+            )}
+            {isUnassignedWithOpenProject && projectSummary && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--omni-text-muted)' }}>
+                <span>Unlinked chat ({projectSummary.name} omitted)</span>
+                {onLinkSessionToActiveProject && (
+                  <button
+                    type="button"
+                    onClick={onLinkSessionToActiveProject}
+                    style={{
+                      background: 'var(--omni-bg)',
+                      border: '1px solid var(--omni-border)',
+                      color: 'var(--omni-accent)',
+                      borderRadius: '5px',
+                      padding: '1px 7px',
+                      fontSize: '11.5px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Link to {projectSummary.name}
+                  </button>
+                )}
+              </span>
+            )}
+            {isMismatchedProject && outboundPreview?.sessionProjectPath && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--omni-warning)' }}>
+                <span>
+                  Chat linked to {outboundPreview.sessionProjectPath.split(/[\\/]/).pop()} (open folder omitted)
+                </span>
+                {projectSummary && onLinkSessionToActiveProject && (
+                  <button
+                    type="button"
+                    onClick={onLinkSessionToActiveProject}
+                    style={{
+                      background: 'var(--omni-bg)',
+                      border: '1px solid var(--omni-border)',
+                      color: 'var(--omni-accent)',
+                      borderRadius: '5px',
+                      padding: '1px 7px',
+                      fontSize: '11.5px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Switch link to {projectSummary.name}
+                  </button>
+                )}
+              </span>
+            )}
+            {routingPolicy !== 'local_only' && ((projectSummary && includeProjectSearch && !isUnassignedWithOpenProject && !isMismatchedProject) || attachedPaths.length > 0) && (
+              <span style={{ color: 'var(--omni-warning)' }}>
+                Excerpts will be sent to cloud route
+              </span>
+            )}
+          </div>
+
+          {onPreviewContext && (
+            <button
+              type="button"
+              onClick={() => {
+                const next = !contextPreviewOpen;
+                setContextPreviewOpen(next);
+                if (next) void onPreviewContext(prompt);
+              }}
+              style={{
+                background: 'transparent',
+                border: '1px solid var(--omni-border)',
+                color: 'var(--omni-accent)',
+                borderRadius: '6px',
+                padding: '2px 8px',
+                fontSize: '12px',
+                cursor: 'pointer',
+              }}
+            >
+              {contextPreviewOpen ? 'Hide Context Preview' : 'Preview Outbound Context'}
+            </button>
+          )}
+        </div>
+
+        {previewStaleNotice && (
           <div
             style={{
+              padding: '8px 10px',
+              borderRadius: '8px',
+              border: '1px solid var(--omni-warning-border)',
+              background: 'var(--omni-warning-bg)',
+              color: 'var(--omni-warning)',
+              fontSize: '12px',
               display: 'flex',
               flexWrap: 'wrap',
-              alignItems: 'center',
               justifyContent: 'space-between',
+              alignItems: 'center',
               gap: '8px',
-              paddingBottom: '6px',
-              borderBottom: '1px solid var(--omni-border-subtle)',
-              fontSize: '12px',
-              color: 'var(--omni-text-muted)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-              {projectSummary && onToggleIncludeProjectSearch && (
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={includeProjectSearch}
-                    onChange={(e) => onToggleIncludeProjectSearch(e.target.checked)}
-                  />
-                  <span>Include project search ({projectSummary.name})</span>
-                </label>
+            <span>{previewStaleNotice}</span>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              {onPreviewContext && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextPreviewOpen(true);
+                    void onPreviewContext(prompt);
+                  }}
+                  style={{
+                    padding: '3px 8px',
+                    borderRadius: '5px',
+                    border: 'none',
+                    background: 'var(--omni-accent-strong)',
+                    color: '#FFFFFF',
+                    fontSize: '11.5px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Refresh Preview
+                </button>
               )}
-              {routingPolicy !== 'local_only' && (includeProjectSearch || attachedPaths.length > 0) && (
-                <span style={{ color: 'var(--omni-warning)' }}>
-                  Excerpts will be sent to cloud route
-                </span>
+              {prompt.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const text = prompt.trim();
+                    setPrompt('');
+                    void onSend(
+                      text,
+                      depthMode,
+                      leadModel,
+                      [...DEFAULT_COUNCIL_MEMBERS],
+                      chosenEngine,
+                      routingPolicy,
+                      attachedPaths,
+                      { useReviewedFingerprint: contextPreviewOpen, allowUnreviewedFallback: true }
+                    );
+                  }}
+                  style={{
+                    padding: '3px 8px',
+                    borderRadius: '5px',
+                    border: '1px solid var(--omni-border)',
+                    background: 'var(--omni-bg)',
+                    color: 'var(--omni-text)',
+                    fontSize: '11.5px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Allow fallback send
+                </button>
               )}
             </div>
-
-            {onPreviewContext && (
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !contextPreviewOpen;
-                  setContextPreviewOpen(next);
-                  if (next) void onPreviewContext(prompt);
-                }}
-                style={{
-                  background: 'transparent',
-                  border: '1px solid var(--omni-border)',
-                  color: 'var(--omni-accent)',
-                  borderRadius: '6px',
-                  padding: '2px 8px',
-                  fontSize: '12px',
-                  cursor: 'pointer',
-                }}
-              >
-                {contextPreviewOpen ? 'Hide Context Preview' : 'Preview Outbound Context'}
-              </button>
-            )}
           </div>
         )}
 
@@ -420,15 +555,57 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
               borderRadius: '8px',
               padding: '8px 10px',
               fontSize: '12px',
-              maxHeight: '150px',
+              maxHeight: '190px',
               overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
-              gap: '4px',
+              gap: '5px',
             }}
           >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <strong style={{ color: 'var(--omni-text)' }}>
+                Destination: {outboundPreview.destinationSummary}
+              </strong>
+              <span style={{ color: outboundPreview.isExternalDestination ? 'var(--omni-warning)' : 'var(--omni-accent)', fontSize: '11.5px' }}>
+                {outboundPreview.isExternalDestination ? 'External route' : 'Loopback local'}
+              </span>
+            </div>
+
+            {Array.isArray(outboundPreview.fallbackDestinations) && outboundPreview.fallbackDestinations.length > 0 && (
+              <div style={{ color: 'var(--omni-text-muted)', fontSize: '11.5px' }}>
+                Fallback destinations: {outboundPreview.fallbackDestinations.join(', ')}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', color: 'var(--omni-text-muted)', fontSize: '11.5px' }}>
+              <span>History turns: {outboundPreview.historyTurnsIncluded ?? 0}</span>
+              <span>
+                Custom Instructions: {outboundPreview.customInstructionsActive ? `On (${outboundPreview.customInstructionsVisibility})` : 'Off / excluded for route'}
+              </span>
+              <span>Saved Memory: {outboundPreview.memoryEnabled ? `${(outboundPreview.usedMemories || []).length} matched` : 'Off'}</span>
+            </div>
+
+            {outboundPreview.containsLocalOnlyContext && (
+              <div style={{ color: 'var(--omni-warning)', fontSize: '11.5px' }}>
+                Local-only context active in this outbound request.
+              </div>
+            )}
+
+            {Array.isArray(outboundPreview.usedMemories) && outboundPreview.usedMemories.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                <div style={{ fontWeight: 600, color: 'var(--omni-text)' }}>
+                  Saved Memories included ({outboundPreview.usedMemories.length}):
+                </div>
+                {outboundPreview.usedMemories.map((mem) => (
+                  <div key={mem.id} style={{ color: 'var(--omni-accent)', fontSize: '11.5px' }}>
+                    [{mem.scope} · {mem.visibility}] {mem.title}
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div style={{ fontWeight: 600, color: 'var(--omni-text)' }}>
-              Files included before Send ({outboundPreview.citations.length}):
+              Workspace excerpts ({outboundPreview.citations.length}):
             </div>
             {outboundPreview.citations.length === 0 ? (
               <span style={{ color: 'var(--omni-text-muted)' }}>No workspace files matched or attached for this prompt.</span>
@@ -690,6 +867,16 @@ export const ModernComposer: React.FC<ModernComposerProps> = ({
                 }}
               >
                 <div style={{ fontWeight: 600, color: 'var(--omni-text)' }}>Advanced Options</div>
+                {onToggleUseMemory && (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--omni-text-secondary)', fontSize: '12px', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={useMemory}
+                      onChange={(e) => onToggleUseMemory(e.target.checked)}
+                    />
+                    <span>Include Saved Memory in this request</span>
+                  </label>
+                )}
                 <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', color: 'var(--omni-text-muted)', fontSize: '12px' }}>
                   Response Length
                   <select

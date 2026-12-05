@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CUSTOM_ENDPOINT_PRESETS } from '../../../../shared/models';
 import type {
   BillingStatus,
+  CustomInstructions,
   CustomProviderPresetId,
+  MemoryVisibility,
   ModelAvailabilityInfo,
   OllamaStatus,
   ProviderId,
@@ -11,13 +13,16 @@ import type {
   UniversalAppSettings,
 } from '../../../../shared/types';
 
-export type SettingsTab = 'models' | 'appearance' | 'general' | 'labs';
+export type SettingsTab = 'models' | 'memory' | 'appearance' | 'general' | 'labs';
 
 interface SettingsModalProps {
   isOpen: boolean;
   initialTab?: SettingsTab;
   onClose: () => void;
   settings: UniversalAppSettings;
+  customInstructions?: CustomInstructions;
+  onSaveCustomInstructions?: (instructions: CustomInstructions) => Promise<{ ok: boolean; error?: string; instructions?: CustomInstructions }>;
+  onOpenMemoryInspector?: () => void;
   ollamaStatus?: OllamaStatus;
   onRefreshOllama?: (baseUrl?: string) => Promise<OllamaStatus | null>;
   onUpdateSettings: (updates: Partial<UniversalAppSettings>) => Promise<UniversalAppSettings | void> | void;
@@ -32,6 +37,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialTab = 'models',
   onClose,
   settings,
+  customInstructions,
+  onSaveCustomInstructions,
+  onOpenMemoryInspector,
   ollamaStatus,
   onRefreshOllama,
   onUpdateSettings,
@@ -55,6 +63,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [ollamaUrl, setOllamaUrl] = useState(settings.ollamaBaseUrl || 'http://127.0.0.1:11434');
   const [capInput, setCapInput] = useState(String(settings.monthlyCloudCapUsd ?? 5));
   const [licenseInput, setLicenseInput] = useState('');
+  const resolvedCI = customInstructions || settings.customInstructions || {
+    enabled: false,
+    aboutUser: '',
+    responseStyle: '',
+    visibility: 'local_only' as MemoryVisibility,
+  };
+  const [ciEnabled, setCiEnabled] = useState<boolean>(Boolean(resolvedCI.enabled));
+  const [ciAboutUser, setCiAboutUser] = useState<string>(resolvedCI.aboutUser || '');
+  const [ciResponseStyle, setCiResponseStyle] = useState<string>(resolvedCI.responseStyle || '');
+  const [ciVisibility, setCiVisibility] = useState<MemoryVisibility>(resolvedCI.visibility === 'all_routes' ? 'all_routes' : 'local_only');
   const [billingStatus, setBillingStatus] = useState<BillingStatus>({
     isSubscribed: false,
     tier: 'free',
@@ -88,6 +106,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     settings.customModelId,
     settings.customIsPaid,
   ]);
+
+  useEffect(() => {
+    const src = customInstructions || settings.customInstructions;
+    if (src) {
+      setCiEnabled(Boolean(src.enabled));
+      setCiAboutUser(src.aboutUser || '');
+      setCiResponseStyle(src.responseStyle || '');
+      setCiVisibility(src.visibility === 'all_routes' ? 'all_routes' : 'local_only');
+    }
+  }, [isOpen, customInstructions, settings.customInstructions]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -228,8 +256,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setStatusNotice(`Monthly paid-cloud cap set to $${sanitized.toFixed(2)}.`);
   };
 
+  const handleSaveInstructions = async () => {
+    const next: CustomInstructions = {
+      enabled: ciEnabled,
+      aboutUser: ciAboutUser,
+      responseStyle: ciResponseStyle,
+      visibility: ciVisibility,
+    };
+    if (onSaveCustomInstructions) {
+      const res = await onSaveCustomInstructions(next);
+      if (res.ok) {
+        setStatusNotice('Saved Custom Instructions.');
+      } else {
+        setStatusNotice(res.error || 'Failed to save Custom Instructions.');
+      }
+      return;
+    }
+    try {
+      await onUpdateSettings({ customInstructions: next });
+      setStatusNotice('Saved Custom Instructions.');
+    } catch (err: any) {
+      setStatusNotice(String(err?.message || err));
+    }
+  };
+
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: 'models', label: 'Models & Health' },
+    { id: 'memory', label: 'Memory & Instructions' },
     { id: 'appearance', label: 'Appearance & Fonts' },
     { id: 'general', label: 'Routing & General' },
     { id: 'labs', label: 'Developer & Labs' },
@@ -789,6 +842,150 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <option value="bn">Bangla (বাংলা)</option>
                 </select>
               </label>
+            </div>
+          )}
+
+          {activeTab === 'memory' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', fontSize: '13.5px' }}>
+              <div style={{ padding: '14px', borderRadius: '8px', border: '1px solid var(--omni-border)', background: 'var(--omni-bg)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>Saved Memory &amp; Project Context</div>
+                    <div style={{ fontSize: '12px', color: 'var(--omni-text-muted)', marginTop: '2px' }}>
+                      Explicitly saved facts and project conventions. New items default to Local only.
+                    </div>
+                  </div>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Enable Saved Memory"
+                      checked={settings.memoryEnabled !== false}
+                      onChange={(e) => void onUpdateSettings({ memoryEnabled: e.target.checked })}
+                    />
+                    <span>{settings.memoryEnabled !== false ? 'Enabled' : 'Disabled'}</span>
+                  </label>
+                </div>
+                {onOpenMemoryInspector && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenMemoryInspector();
+                    }}
+                    style={{
+                      alignSelf: 'flex-start',
+                      padding: '6px 12px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-accent)',
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Manage Memories in Inspector
+                  </button>
+                )}
+              </div>
+
+              <div style={{ padding: '14px', borderRadius: '8px', border: '1px solid var(--omni-border)', background: 'var(--omni-bg)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>Custom Instructions (Separate Switch)</div>
+                    <div style={{ fontSize: '12px', color: 'var(--omni-text-muted)', marginTop: '2px' }}>
+                      Applies independently even when Saved Memory is off. Sent in system instructions.
+                    </div>
+                  </div>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Enable Custom Instructions"
+                      checked={ciEnabled}
+                      onChange={(e) => setCiEnabled(e.target.checked)}
+                    />
+                    <span>{ciEnabled ? 'Enabled' : 'Disabled'}</span>
+                  </label>
+                </div>
+
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                  <span style={{ fontWeight: 600, fontSize: '12.5px' }}>What should OmniFree know about you?</span>
+                  <textarea
+                    rows={3}
+                    maxLength={800}
+                    value={ciAboutUser}
+                    onChange={(e) => setCiAboutUser(e.target.value)}
+                    placeholder="Role, languages (e.g. English + Bangla), preferred stack, domain..."
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-text)',
+                      fontSize: '13px',
+                      resize: 'vertical',
+                    }}
+                  />
+                </label>
+
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                  <span style={{ fontWeight: 600, fontSize: '12.5px' }}>How should OmniFree respond?</span>
+                  <textarea
+                    rows={3}
+                    maxLength={800}
+                    value={ciResponseStyle}
+                    onChange={(e) => setCiResponseStyle(e.target.value)}
+                    placeholder="Concise structure, code block style, verification habits..."
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-text)',
+                      fontSize: '13px',
+                      resize: 'vertical',
+                    }}
+                  />
+                </label>
+
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                  <span style={{ fontWeight: 600, fontSize: '12.5px' }}>Custom Instructions Route Visibility</span>
+                  <select
+                    value={ciVisibility}
+                    onChange={(e) => setCiVisibility(e.target.value as MemoryVisibility)}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--omni-border)',
+                      background: 'var(--omni-surface)',
+                      color: 'var(--omni-text)',
+                      fontSize: '13px',
+                    }}
+                  >
+                    <option value="local_only">Local only (default, Ollama / local loopback)</option>
+                    <option value="all_routes">Allow external routes (explicit opt-in)</option>
+                  </select>
+                </label>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveInstructions()}
+                    style={{
+                      padding: '8px 16px',
+                      borderRadius: '6px',
+                      border: 'none',
+                      background: 'var(--omni-accent-strong)',
+                      color: '#FFFFFF',
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Save Custom Instructions
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 

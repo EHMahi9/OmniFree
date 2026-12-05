@@ -10,8 +10,18 @@ interface MasterAnswerCardProps {
   onInspectCitation?: (citation: WorkspaceCitation) => void;
   onReviewAnswer?: (turn: CouncilTurn) => void;
   onContinueTurn?: (turn: CouncilTurn) => void;
+  onContinueLocally?: (turn: CouncilTurn) => void;
+  onReviewLocally?: (turn: CouncilTurn) => void;
   onOpenReviewInspector?: (turnId: string) => void;
   onSaveArtifact?: (turn: CouncilTurn, candidateIndex?: number) => void;
+  onSaveToMemory?: (draft: {
+    title: string;
+    content: string;
+    sourceType: 'turn';
+    sourceSessionId?: string;
+    sourceTurnId: string;
+    visibility: 'local_only';
+  }) => void;
 }
 
 export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
@@ -20,8 +30,11 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
   onInspectCitation,
   onReviewAnswer,
   onContinueTurn,
+  onContinueLocally,
+  onReviewLocally,
   onOpenReviewInspector,
   onSaveArtifact,
+  onSaveToMemory,
 }) => {
   const [detailsOpen, setDetailsOpen] = useState<boolean>(() => {
     try {
@@ -67,6 +80,26 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
         setTimeout(() => setCopied(false), 2000);
       }).catch(console.error);
     }
+  };
+
+  const handleSaveMemoryClick = () => {
+    if (!onSaveToMemory || !turn.masterAnswer) return;
+    let selected = '';
+    if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+      const sel = window.getSelection()?.toString().trim() || '';
+      if (sel.length >= 6 && turn.masterAnswer.includes(sel)) {
+        selected = sel;
+      }
+    }
+    const content = (selected || turn.masterAnswer).slice(0, 1200);
+    onSaveToMemory({
+      title: (turn.userPrompt || 'Saved response note').slice(0, 80),
+      content,
+      sourceType: 'turn',
+      sourceSessionId: turn.sessionId,
+      sourceTurnId: turn.id,
+      visibility: 'local_only',
+    });
   };
 
   const liveStatusText =
@@ -211,6 +244,40 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
               </span>
             )}
 
+            {turn.containsLocalOnlyContext && (
+              <span
+                title="Contains local-only context; excluded from external cloud routes"
+                style={{
+                  fontSize: '11.5px',
+                  fontWeight: 500,
+                  color: 'var(--omni-warning)',
+                  background: 'var(--omni-warning-bg)',
+                  border: '1px solid var(--omni-warning-border)',
+                  padding: '2px 7px',
+                  borderRadius: '999px',
+                }}
+              >
+                Local-only context
+              </span>
+            )}
+
+            {Array.isArray(turn.usedMemories) && turn.usedMemories.length > 0 && (
+              <span
+                title={turn.usedMemories.map((m) => `${m.title} (${m.scope})`).join(', ')}
+                style={{
+                  fontSize: '11.5px',
+                  fontWeight: 500,
+                  color: 'var(--omni-text-secondary)',
+                  background: 'var(--omni-surface)',
+                  border: '1px solid var(--omni-border)',
+                  padding: '2px 7px',
+                  borderRadius: '999px',
+                }}
+              >
+                Memories used ({turn.usedMemories.length})
+              </span>
+            )}
+
             {isStopped && (
               <span
                 style={{
@@ -323,6 +390,26 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
                 </button>
               )}
 
+              {onSaveToMemory && (
+                <button
+                  type="button"
+                  onClick={handleSaveMemoryClick}
+                  title="Save selected text or answer to Saved Memory (opens editable confirmation)"
+                  style={{
+                    background: 'var(--omni-surface)',
+                    border: '1px solid var(--omni-border)',
+                    color: 'var(--omni-text-secondary)',
+                    borderRadius: '6px',
+                    padding: '5px 10px',
+                    fontSize: '12.5px',
+                    fontWeight: 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Save to Memory
+                </button>
+              )}
+
               {isSingleModel && !isStreaming && turn.status === 'completed' && onReviewAnswer && (
                 <button
                   type="button"
@@ -406,6 +493,46 @@ export const MasterAnswerCard: React.FC<MasterAnswerCardProps> = ({
                 }}
               >
                 {turn.error || 'Model request failed.'}
+                {/local-only context|LOCAL_CONTEXT_REQUIRED/i.test(turn.error || '') && (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px' }}>
+                    {onContinueLocally && /continu/i.test(turn.error || '') && (
+                      <button
+                        type="button"
+                        onClick={() => onContinueLocally(turn)}
+                        style={{
+                          padding: '5px 10px',
+                          borderRadius: '6px',
+                          border: 'none',
+                          background: 'var(--omni-accent-strong)',
+                          color: '#FFFFFF',
+                          fontSize: '12.5px',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Continue locally (Ollama)
+                      </button>
+                    )}
+                    {onReviewLocally && /review/i.test(turn.error || '') && (
+                      <button
+                        type="button"
+                        onClick={() => onReviewLocally(turn)}
+                        style={{
+                          padding: '5px 10px',
+                          borderRadius: '6px',
+                          border: 'none',
+                          background: 'var(--omni-accent-strong)',
+                          color: '#FFFFFF',
+                          fontSize: '12.5px',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Review locally (Ollama)
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
               {turn.masterAnswer && <MarkdownRenderer content={turn.masterAnswer} isStreaming={false} />}
             </div>

@@ -2,12 +2,15 @@ import React, { useEffect, useState } from 'react';
 import type {
   ArtifactKind,
   CouncilTurn,
+  MemoryVisibility,
+  SavedMemoryItem,
   WorkspaceArtifact,
   WorkspaceCitation,
   WorkspaceProjectSummary,
   WorkspaceTreeEntry,
 } from '../../../../shared/types';
 import type { InspectorTab } from '../../state/useWorkspaceStore';
+import type { MemorySaveDraft } from '../modals/SaveToMemoryModal';
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
 
 interface ContextualInspectorProps {
@@ -35,6 +38,13 @@ interface ContextualInspectorProps {
   onExportArtifact: (artifactId: string) => Promise<{ ok: boolean; filePath?: string; canceled?: boolean; error?: string } | undefined>;
   reviewTurn: CouncilTurn | null;
   activityLogs: string[];
+  memories?: SavedMemoryItem[];
+  memoryEnabled?: boolean;
+  onToggleMemoryEnabled?: (enabled: boolean) => void;
+  onOpenMemoryModal?: (draft: MemorySaveDraft) => void;
+  onToggleMemoryItem?: (params: { id: string; enabled?: boolean; pinned?: boolean; visibility?: MemoryVisibility }) => Promise<void> | void;
+  onDeleteMemoryItem?: (id: string) => Promise<void> | void;
+  onRelinkProject?: (oldProjectPath: string, newProjectPath: string) => Promise<void> | void;
 }
 
 export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
@@ -55,8 +65,16 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
   onExportArtifact,
   reviewTurn,
   activityLogs,
+  memories = [],
+  memoryEnabled = true,
+  onToggleMemoryEnabled,
+  onOpenMemoryModal,
+  onToggleMemoryItem,
+  onDeleteMemoryItem,
+  onRelinkProject,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [memoryScopeFilter, setMemoryScopeFilter] = useState<'all' | 'global' | 'project'>('all');
   const [searchResults, setSearchResults] = useState<WorkspaceCitation[]>([]);
   const [filePreview, setFilePreview] = useState<{
     relativePath: string;
@@ -152,6 +170,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
 
   const tabs: Array<{ id: InspectorTab; label: string }> = [
     { id: 'sources', label: 'Sources' },
+    { id: 'memory', label: `Memory${memories.length > 0 ? ` (${memories.length})` : ''}` },
     { id: 'artifact', label: `Artifact${artifacts.length > 0 ? ` (${artifacts.length})` : ''}` },
     { id: 'review', label: 'Review' },
     { id: 'activity', label: 'Activity' },
@@ -319,21 +338,55 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
                       <span style={{ fontFamily: 'var(--omni-font-mono)', color: 'var(--omni-accent)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         {filePreview.relativePath}:{filePreview.startLine}-{filePreview.endLine}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => onAttachPath(filePreview.relativePath)}
-                        style={{
-                          padding: '2px 7px',
-                          borderRadius: '4px',
-                          border: '1px solid var(--omni-border)',
-                          background: 'var(--omni-surface)',
-                          color: 'var(--omni-text)',
-                          fontSize: '12px',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        + Attach
-                      </button>
+                      <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                        {onOpenMemoryModal && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const absPath = projectSummary
+                                ? `${projectSummary.rootPath.replace(/\/+$/, '')}/${filePreview.relativePath}`
+                                : filePreview.relativePath;
+                              onOpenMemoryModal({
+                                title: `Source: ${filePreview.relativePath}:${filePreview.startLine}-${filePreview.endLine}`,
+                                content: filePreview.content.slice(0, 1200),
+                                scope: projectSummary ? 'project' : 'global',
+                                projectPath: projectSummary?.rootPath,
+                                visibility: 'local_only',
+                                sourceType: 'citation',
+                                sourcePath: absPath,
+                                sourceStartLine: filePreview.startLine,
+                                sourceEndLine: filePreview.endLine,
+                              });
+                            }}
+                            style={{
+                              padding: '2px 7px',
+                              borderRadius: '4px',
+                              border: '1px solid var(--omni-border)',
+                              background: 'var(--omni-surface)',
+                              color: 'var(--omni-accent)',
+                              fontSize: '12px',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Save to Memory
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onAttachPath(filePreview.relativePath)}
+                          style={{
+                            padding: '2px 7px',
+                            borderRadius: '4px',
+                            border: '1px solid var(--omni-border)',
+                            background: 'var(--omni-surface)',
+                            color: 'var(--omni-text)',
+                            fontSize: '12px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          + Attach
+                        </button>
+                      </div>
                     </div>
                     <pre
                       style={{
@@ -586,6 +639,34 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
                   Export File...
                 </button>
               )}
+              {onOpenMemoryModal && editingContent.trim() && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenMemoryModal({
+                      title: editingTitle.trim() || activeArtifact?.title || 'Artifact Note',
+                      content: editingContent.trim().slice(0, 1200),
+                      scope: projectSummary ? 'project' : 'global',
+                      projectPath: projectSummary?.rootPath,
+                      visibility: 'local_only',
+                      sourceType: 'artifact',
+                      sourceTurnId: activeArtifact?.turnId,
+                    })
+                  }
+                  style={{
+                    padding: '7px 12px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--omni-border)',
+                    background: 'var(--omni-bg)',
+                    color: 'var(--omni-accent)',
+                    fontSize: '13px',
+                    fontWeight: 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Save to Memory
+                </button>
+              )}
             </div>
 
             {artifactNotice && (
@@ -593,6 +674,250 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
             )}
           </>
         )}
+
+        {activeTab === 'memory' && (() => {
+          const activeRoot = projectSummary?.rootPath || '';
+          const filtered = memories.filter((m) => {
+            if (memoryScopeFilter === 'global') return m.scope === 'global';
+            if (memoryScopeFilter === 'project') {
+              if (m.scope !== 'project') return false;
+              return activeRoot ? m.projectPath === activeRoot : true;
+            }
+            return true;
+          });
+          const relinkCandidates = Array.from(
+            new Set(
+              memories
+                .filter((m) => m.scope === 'project' && m.projectPath && (!activeRoot || m.projectPath !== activeRoot))
+                .map((m) => m.projectPath as string)
+            )
+          );
+
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={memoryEnabled}
+                    onChange={(e) => onToggleMemoryEnabled?.(e.target.checked)}
+                  />
+                  <span>Saved Memory {memoryEnabled ? 'On' : 'Off'}</span>
+                </label>
+                {onOpenMemoryModal && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenMemoryModal({
+                        title: '',
+                        content: '',
+                        scope: projectSummary ? 'project' : 'global',
+                        projectPath: projectSummary?.rootPath,
+                        visibility: 'local_only',
+                        sourceType: 'manual',
+                      })
+                    }
+                    style={{
+                      padding: '5px 10px',
+                      borderRadius: '6px',
+                      border: 'none',
+                      background: 'var(--omni-accent-strong)',
+                      color: '#FFFFFF',
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    + New Memory
+                  </button>
+                )}
+              </div>
+
+              {!memoryEnabled && (
+                <div style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--omni-warning-border)', background: 'var(--omni-warning-bg)', fontSize: '12px', color: 'var(--omni-warning)' }}>
+                  Saved Memory is turned off. Stored items remain here and will not be injected into prompts until re-enabled.
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                {(['all', 'global', 'project'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setMemoryScopeFilter(mode)}
+                    style={{
+                      padding: '4px 9px',
+                      borderRadius: '6px',
+                      border: memoryScopeFilter === mode ? '1px solid var(--omni-accent-border)' : '1px solid var(--omni-border)',
+                      background: memoryScopeFilter === mode ? 'var(--omni-accent-bg)' : 'var(--omni-bg)',
+                      color: memoryScopeFilter === mode ? 'var(--omni-accent)' : 'var(--omni-text-muted)',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {mode === 'all' ? 'All' : mode === 'global' ? 'Global' : 'Project'}
+                  </button>
+                ))}
+              </div>
+
+              {projectSummary && onRelinkProject && relinkCandidates.length > 0 && (
+                <div style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--omni-border)', background: 'var(--omni-bg)', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px' }}>
+                  <span style={{ color: 'var(--omni-text-muted)' }}>
+                    Found project memories linked to another folder path:
+                  </span>
+                  {relinkCandidates.map((oldPath) => (
+                    <button
+                      key={oldPath}
+                      type="button"
+                      onClick={() => void onRelinkProject(oldPath, projectSummary.rootPath)}
+                      style={{
+                        alignSelf: 'flex-start',
+                        padding: '4px 8px',
+                        borderRadius: '5px',
+                        border: '1px solid var(--omni-border)',
+                        background: 'var(--omni-surface)',
+                        color: 'var(--omni-accent)',
+                        fontSize: '11.5px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Relink "{oldPath.split('/').pop() || oldPath}" -&gt; {projectSummary.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {filtered.length === 0 ? (
+                <div style={{ padding: '14px', borderRadius: '8px', border: '1px dashed var(--omni-border)', background: 'var(--omni-bg)', fontSize: '12.5px', color: 'var(--omni-text-muted)', lineHeight: 1.55 }}>
+                  No saved memories in this view. Click <strong>+ New Memory</strong> or use <strong>Save to Memory</strong> on any answer, source snippet, or artifact.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {filtered.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{
+                        padding: '10px',
+                        borderRadius: '8px',
+                        border: '1px solid var(--omni-border)',
+                        background: 'var(--omni-bg)',
+                        opacity: item.enabled ? 1 : 0.6,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                        <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--omni-text)' }}>{item.title}</div>
+                        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', flexShrink: 0 }}>
+                          <span style={{ fontSize: '11px', padding: '1px 6px', borderRadius: '4px', border: '1px solid var(--omni-border)', color: 'var(--omni-text-muted)' }}>
+                            {item.scope === 'project' ? 'Project' : 'Global'}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: '11px',
+                              padding: '1px 6px',
+                              borderRadius: '4px',
+                              border: `1px solid ${item.visibility === 'all_routes' ? 'var(--omni-warning-border)' : 'var(--omni-accent-border)'}`,
+                              color: item.visibility === 'all_routes' ? 'var(--omni-warning)' : 'var(--omni-accent)',
+                            }}
+                          >
+                            {item.visibility === 'all_routes' ? 'External OK' : 'Local only'}
+                          </span>
+                          {item.pinned && (
+                            <span style={{ fontSize: '11px', padding: '1px 6px', borderRadius: '4px', border: '1px solid var(--omni-accent-border)', color: 'var(--omni-accent)' }}>
+                              Pinned
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ fontSize: '12.5px', color: 'var(--omni-text-secondary)', lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>
+                        {item.content}
+                      </div>
+
+                      {item.sourcePath && (
+                        <div style={{ fontSize: '11px', fontFamily: 'var(--omni-font-mono)', color: 'var(--omni-text-muted)' }}>
+                          Source: {item.sourcePath}{item.sourceStartLine ? `:${item.sourceStartLine}-${item.sourceEndLine ?? item.sourceStartLine}` : ''}
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', paddingTop: '4px' }}>
+                        {onToggleMemoryItem && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void onToggleMemoryItem({ id: item.id, enabled: !item.enabled })}
+                              style={{ fontSize: '11.5px', padding: '3px 7px', borderRadius: '4px', border: '1px solid var(--omni-border)', background: 'var(--omni-surface)', color: 'var(--omni-text)', cursor: 'pointer' }}
+                            >
+                              {item.enabled ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void onToggleMemoryItem({ id: item.id, pinned: !item.pinned })}
+                              style={{ fontSize: '11.5px', padding: '3px 7px', borderRadius: '4px', border: '1px solid var(--omni-border)', background: 'var(--omni-surface)', color: 'var(--omni-text)', cursor: 'pointer' }}
+                            >
+                              {item.pinned ? 'Unpin' : 'Pin'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void onToggleMemoryItem({
+                                  id: item.id,
+                                  visibility: item.visibility === 'all_routes' ? 'local_only' : 'all_routes',
+                                })
+                              }
+                              style={{ fontSize: '11.5px', padding: '3px 7px', borderRadius: '4px', border: '1px solid var(--omni-border)', background: 'var(--omni-surface)', color: 'var(--omni-warning)', cursor: 'pointer' }}
+                            >
+                              {item.visibility === 'all_routes' ? 'Restrict to Local' : 'Allow External'}
+                            </button>
+                          </>
+                        )}
+                        {onOpenMemoryModal && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenMemoryModal({
+                                id: item.id,
+                                title: item.title,
+                                content: item.content,
+                                scope: item.scope,
+                                projectPath: item.projectPath,
+                                visibility: item.visibility,
+                                enabled: item.enabled,
+                                pinned: item.pinned,
+                                tags: item.tags,
+                                sourceType: item.sourceType,
+                                sourceSessionId: item.sourceSessionId,
+                                sourceTurnId: item.sourceTurnId,
+                                sourcePath: item.sourcePath,
+                                sourceStartLine: item.sourceStartLine,
+                                sourceEndLine: item.sourceEndLine,
+                              })
+                            }
+                            style={{ fontSize: '11.5px', padding: '3px 7px', borderRadius: '4px', border: '1px solid var(--omni-border)', background: 'var(--omni-surface)', color: 'var(--omni-accent)', cursor: 'pointer' }}
+                          >
+                            Edit
+                          </button>
+                        )}
+                        {onDeleteMemoryItem && (
+                          <button
+                            type="button"
+                            onClick={() => void onDeleteMemoryItem(item.id)}
+                            style={{ fontSize: '11.5px', padding: '3px 7px', borderRadius: '4px', border: '1px solid var(--omni-danger-border)', background: 'var(--omni-danger-bg)', color: 'var(--omni-danger)', cursor: 'pointer' }}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {activeTab === 'review' && (
           <>

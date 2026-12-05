@@ -14,6 +14,11 @@ import type {
   BillingStatus,
   ConsensusDepthMode,
   CouncilTurn,
+  CustomInstructions,
+  MemoryScope,
+  MemorySourceType,
+  MemoryStateSnapshot,
+  MemoryVisibility,
   OllamaStatus,
   OmniEngine,
   ProviderId,
@@ -23,11 +28,13 @@ import type {
   UniversalChatSession,
   WorkspaceArtifact,
   WorkspaceCitation,
+  WorkspaceContextPreviewResult,
   WorkspaceProjectSummary,
   WorkspaceTreeEntry,
 } from '../../../shared/types';
+import type { MemorySaveDraft } from '../components/modals/SaveToMemoryModal';
 
-export type InspectorTab = 'sources' | 'artifact' | 'review' | 'activity';
+export type InspectorTab = 'sources' | 'memory' | 'artifact' | 'review' | 'activity';
 
 export interface ActiveRunState {
   queryId: string;
@@ -40,6 +47,7 @@ export interface ActiveRunState {
 export interface SessionSummary {
   id: string;
   title: string;
+  projectPath?: string;
   createdAt: string;
   updatedAt: string;
   turnCount: number;
@@ -98,11 +106,21 @@ export function useWorkspaceStore(options: {
   const [projectFiles, setProjectFiles] = useState<WorkspaceTreeEntry[]>([]);
   const [attachedPaths, setAttachedPaths] = useState<string[]>([]);
   const [includeProjectSearch, setIncludeProjectSearch] = useState<boolean>(true);
-  const [outboundPreview, setOutboundPreview] = useState<{
-    citations: WorkspaceCitation[];
-    contextPreview?: string;
-    excludedPaths?: string[];
-  } | null>(null);
+  const [useMemory, setUseMemory] = useState<boolean>(true);
+  const [outboundPreview, setOutboundPreview] = useState<WorkspaceContextPreviewResult | null>(null);
+  const [previewStaleNotice, setPreviewStaleNotice] = useState<string>('');
+  const [memorySnapshot, setMemorySnapshot] = useState<MemoryStateSnapshot>({
+    schemaVersion: 1,
+    customInstructions: {
+      enabled: false,
+      aboutUser: '',
+      responseStyle: '',
+      visibility: 'local_only',
+    },
+    memories: [],
+  });
+  const [saveMemoryDraft, setSaveMemoryDraft] = useState<MemorySaveDraft | null>(null);
+  const [saveMemoryModalOpen, setSaveMemoryModalOpen] = useState<boolean>(false);
 
   const [selectedEngine, setSelectedEngine] = useState<OmniEngine>('gpt-oss-120b');
   const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy>('free_cloud');
@@ -124,7 +142,7 @@ export function useWorkspaceStore(options: {
   const [activityLogs, setActivityLogs] = useState<string[]>([]);
 
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'models' | 'appearance' | 'general' | 'labs'>('models');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'models' | 'memory' | 'appearance' | 'general' | 'labs'>('models');
   const [paywallOpen, setPaywallOpen] = useState<boolean>(false);
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(false);
   const [draftPrompt, setDraftPrompt] = useState<string>('');
@@ -213,6 +231,8 @@ export function useWorkspaceStore(options: {
   };
 
   const selectSession = async (id: string) => {
+    setOutboundPreview(null);
+    setPreviewStaleNotice('');
     if (sessionCache[id]) {
       setActiveSession(sessionCache[id]);
     }
@@ -227,13 +247,127 @@ export function useWorkspaceStore(options: {
 
   const handleNewSession = async () => {
     if (typeof window !== 'undefined' && window.electronAPI?.sessionCreate) {
-      const newSession = await window.electronAPI.sessionCreate();
+      const activeProject = projectSummary?.rootPath || undefined;
+      const newSession = await window.electronAPI.sessionCreate(undefined, activeProject);
       setSessionCache((prev) => ({ ...prev, [newSession.id]: newSession }));
       setActiveSession(newSession);
+      setOutboundPreview(null);
+      setPreviewStaleNotice('');
       setSessions((prev) => [
-        { id: newSession.id, title: newSession.title, createdAt: newSession.createdAt, updatedAt: newSession.updatedAt, turnCount: 0 },
+        {
+          id: newSession.id,
+          title: newSession.title,
+          projectPath: newSession.projectPath,
+          createdAt: newSession.createdAt,
+          updatedAt: newSession.updatedAt,
+          turnCount: 0,
+        },
         ...prev,
       ]);
+    }
+  };
+
+  const loadMemorySnapshot = async () => {
+    if (typeof window === 'undefined' || !window.electronAPI?.memoryList) return;
+    const snap = await window.electronAPI.memoryList();
+    if (snap) {
+      setMemorySnapshot(snap);
+    }
+  };
+
+  const handleLinkSessionToActiveProject = async () => {
+    if (!activeSession || typeof window === 'undefined' || !window.electronAPI?.sessionLinkProject) return;
+    const targetProject = projectSummary?.rootPath || null;
+    const updated = await window.electronAPI.sessionLinkProject(activeSession.id, targetProject);
+    if (updated) {
+      setActiveSession(updated);
+      setSessionCache((prev) => ({ ...prev, [updated.id]: updated }));
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? { ...s, projectPath: updated.projectPath } : s)));
+      setOutboundPreview(null);
+      setPreviewStaleNotice('');
+    }
+  };
+
+  const openSaveToMemoryModal = (draft: MemorySaveDraft) => {
+    setSaveMemoryDraft({
+      ...draft,
+      visibility: draft.visibility === 'all_routes' ? 'all_routes' : 'local_only',
+    });
+    setSaveMemoryModalOpen(true);
+  };
+
+  const handleSaveMemoryItem = async (input: {
+    id?: string;
+    title: string;
+    content: string;
+    scope: MemoryScope;
+    projectPath?: string;
+    visibility: MemoryVisibility;
+    enabled: boolean;
+    pinned: boolean;
+    tags?: string[];
+    sourceType?: MemorySourceType;
+    sourceSessionId?: string;
+    sourceTurnId?: string;
+    sourcePath?: string;
+    sourceStartLine?: number;
+    sourceEndLine?: number;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (typeof window === 'undefined' || !window.electronAPI?.memorySave) {
+      return { ok: false, error: 'Memory store unavailable.' };
+    }
+    const res = await window.electronAPI.memorySave(input);
+    if (res?.ok) {
+      await loadMemorySnapshot();
+      setOutboundPreview(null);
+    }
+    return res || { ok: false, error: 'Failed to save memory.' };
+  };
+
+  const handleToggleMemoryItem = async (params: {
+    id: string;
+    enabled?: boolean;
+    pinned?: boolean;
+    visibility?: MemoryVisibility;
+  }) => {
+    if (typeof window === 'undefined' || !window.electronAPI?.memoryToggle) return;
+    const res = await window.electronAPI.memoryToggle(params);
+    if (res?.ok) {
+      await loadMemorySnapshot();
+      setOutboundPreview(null);
+    }
+  };
+
+  const handleDeleteMemoryItem = async (id: string) => {
+    if (typeof window === 'undefined' || !window.electronAPI?.memoryDelete) return;
+    const res = await window.electronAPI.memoryDelete(id);
+    if (res?.ok) {
+      await loadMemorySnapshot();
+      setOutboundPreview(null);
+    }
+  };
+
+  const handleSaveCustomInstructions = async (instructions: CustomInstructions) => {
+    if (typeof window === 'undefined' || !window.electronAPI?.memorySaveInstructions) {
+      return { ok: false, error: 'Memory store unavailable.' };
+    }
+    try {
+      const saved = await window.electronAPI.memorySaveInstructions(instructions);
+      setMemorySnapshot((prev) => ({ ...prev, customInstructions: saved }));
+      setSettings((prev) => ({ ...prev, customInstructions: saved }));
+      setOutboundPreview(null);
+      return { ok: true, instructions: saved };
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  };
+
+  const handleRelinkMemoryProject = async (oldProjectPath: string, newProjectPath: string) => {
+    if (typeof window === 'undefined' || !window.electronAPI?.memoryRelinkProject) return;
+    const res = await window.electronAPI.memoryRelinkProject(oldProjectPath, newProjectPath);
+    if (res?.ok) {
+      await loadMemorySnapshot();
+      setOutboundPreview(null);
     }
   };
 
@@ -323,6 +457,7 @@ export function useWorkspaceStore(options: {
     }).catch(console.error);
 
     loadSessions();
+    loadMemorySnapshot();
 
     if (api.onQueryEvent) {
       unbinders.push(api.onQueryEvent((event) => {
@@ -408,6 +543,12 @@ export function useWorkspaceStore(options: {
     return Object.values(activeRuns).find((r) => r.sessionId === sid);
   })();
 
+  const getLocalOllamaEngine = (): OmniEngine => {
+    if (settings.ollamaModel?.trim()) return `ollama:${settings.ollamaModel.trim()}`;
+    if (ollamaStatus.models?.[0]?.id) return `ollama:${ollamaStatus.models[0].id}`;
+    return 'ollama';
+  };
+
   const executeQueryRun = async (params: {
     prompt: string;
     displayPrompt?: string;
@@ -418,6 +559,8 @@ export function useWorkspaceStore(options: {
     explicitPolicy: RoutingPolicy;
     explicitAttachments: string[];
     continueFromTurnId?: string;
+    previewFingerprint?: string;
+    allowUnreviewedFallback?: boolean;
   }): Promise<boolean> => {
     const {
       prompt,
@@ -429,6 +572,8 @@ export function useWorkspaceStore(options: {
       explicitPolicy,
       explicitAttachments,
       continueFromTurnId,
+      previewFingerprint,
+      allowUnreviewedFallback,
     } = params;
     if (!prompt.trim() || !activeSession || inFlightSubmitRef.current) return false;
     const sessionId = activeSession.id;
@@ -444,6 +589,7 @@ export function useWorkspaceStore(options: {
     }
 
     inFlightSubmitRef.current = true;
+    setPreviewStaleNotice('');
     const queryId = `query-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const placeholderId = `turn-${queryId}`;
 
@@ -496,6 +642,9 @@ export function useWorkspaceStore(options: {
         routingPolicy: explicitPolicy,
         responseLength,
         continueFromTurnId,
+        disableMemory: !useMemory,
+        previewFingerprint,
+        allowUnreviewedFallback,
         attachments: explicitAttachments,
         includeProjectSearch,
         depthMode,
@@ -529,12 +678,15 @@ export function useWorkspaceStore(options: {
           finishReason: res.finishReason,
           completionOutcome: res.completionOutcome || 'completed',
           continuationOfTurnId: res.continuationOfTurnId ?? continueFromTurnId,
+          usedMemories: res.usedMemories,
+          containsLocalOnlyContext: res.containsLocalOnlyContext,
           usage: res.usage,
           estimatedCostUsd: res.estimatedCostUsd,
           latencyMs: res.latencyMs,
           status: 'completed',
         }));
         if (!continueFromTurnId) setAttachedPaths([]);
+        setOutboundPreview(null);
         await loadSessions();
         window.electronAPI?.billingGetStatus?.().then((bst) => bst && setBillingStatus(bst)).catch(() => {});
         window.electronAPI?.settingsGet?.().then((st) => st && setSettings(st)).catch(() => {});
@@ -548,9 +700,24 @@ export function useWorkspaceStore(options: {
           masterAnswer: res.response || t.masterAnswer || '',
           finishReason: res.finishReason,
           completionOutcome: 'stopped',
+          usedMemories: res.usedMemories,
+          containsLocalOnlyContext: res.containsLocalOnlyContext,
           status: 'stopped',
           error: undefined,
         }));
+        return false;
+      }
+
+      if (res.previewStale || res.code === 'PREVIEW_STALE') {
+        setActiveSession((prev) =>
+          prev && prev.id === sessionId ? { ...prev, turns: prev.turns.filter((t) => t.id !== placeholderId) } : prev
+        );
+        setSessionCache((prev) =>
+          prev[sessionId]
+            ? { ...prev, [sessionId]: { ...prev[sessionId], turns: prev[sessionId].turns.filter((t) => t.id !== placeholderId) } }
+            : prev
+        );
+        setPreviewStaleNotice(res.error || 'Destination, context, or memories changed since preview. Refresh preview before sending.');
         return false;
       }
 
@@ -560,6 +727,8 @@ export function useWorkspaceStore(options: {
         finishReason: res.finishReason,
         completionOutcome: res.completionOutcome || (res.code === 'TIMEOUT' ? 'timeout' : 'error'),
         effectiveMaxTokens: res.effectiveMaxTokens,
+        usedMemories: res.usedMemories,
+        containsLocalOnlyContext: res.containsLocalOnlyContext,
         status: 'error',
         error: res.error || (res as any).message || 'Query failed.',
       }));
@@ -602,7 +771,11 @@ export function useWorkspaceStore(options: {
     selectedModels: Array<ProviderId | string>,
     chosenEngine: OmniEngine = selectedEngine,
     explicitPolicy: RoutingPolicy = routingPolicy,
-    explicitAttachments: string[] = attachedPaths
+    explicitAttachments: string[] = attachedPaths,
+    sendOptions?: {
+      useReviewedFingerprint?: boolean;
+      allowUnreviewedFallback?: boolean;
+    }
   ): Promise<boolean> =>
     executeQueryRun({
       prompt,
@@ -612,6 +785,8 @@ export function useWorkspaceStore(options: {
       chosenEngine,
       explicitPolicy,
       explicitAttachments,
+      previewFingerprint: sendOptions?.useReviewedFingerprint ? outboundPreview?.previewFingerprint : undefined,
+      allowUnreviewedFallback: sendOptions?.allowUnreviewedFallback,
     });
 
   const handleContinueTurn = async (targetTurn: CouncilTurn): Promise<boolean> => {
@@ -625,6 +800,23 @@ export function useWorkspaceStore(options: {
       selectedModels: [...DEFAULT_COUNCIL_MEMBERS],
       chosenEngine: targetEngine,
       explicitPolicy: targetPolicy,
+      explicitAttachments: [],
+      continueFromTurnId: targetTurn.id,
+    });
+  };
+
+  const handleContinueLocally = async (targetTurn: CouncilTurn): Promise<boolean> => {
+    const localEngine = getLocalOllamaEngine();
+    setRoutingPolicy('local_only');
+    setSelectedEngine(localEngine);
+    return executeQueryRun({
+      prompt: `Continue generating from previous cutoff (${targetTurn.id})`,
+      displayPrompt: 'Continue generating from previous response (Local Ollama)',
+      depthMode: targetTurn.depthMode || settings.defaultDepthMode || 'fast',
+      leadModel: targetTurn.leadModel || settings.defaultLeadModel || 'chatgpt',
+      selectedModels: [...DEFAULT_COUNCIL_MEMBERS],
+      chosenEngine: localEngine,
+      explicitPolicy: 'local_only',
       explicitAttachments: [],
       continueFromTurnId: targetTurn.id,
     });
@@ -648,10 +840,13 @@ export function useWorkspaceStore(options: {
     }
   };
 
-  const handleReviewTurn = async (turn: CouncilTurn) => {
+  const handleReviewTurn = async (turn: CouncilTurn, overrideLocalOnly = false) => {
     if (!activeSession || !turn.masterAnswer) return;
     const sessionId = activeSession.id;
     if (Object.values(activeRunsRef.current).some((r) => r.sessionId === sessionId)) return;
+
+    const effectivePolicy: RoutingPolicy = overrideLocalOnly ? 'local_only' : routingPolicy;
+    const effectiveReviewer = overrideLocalOnly ? getLocalOllamaEngine() : undefined;
 
     const queryId = `review-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const placeholderId = `turn-${queryId}`;
@@ -663,7 +858,7 @@ export function useWorkspaceStore(options: {
         runId: queryId,
         sessionId,
         turnId: placeholderId,
-        phaseLabel: 'Running Council peer review...',
+        phaseLabel: overrideLocalOnly ? 'Running local peer review (Ollama)...' : 'Running Council peer review...',
       },
     }));
 
@@ -672,7 +867,7 @@ export function useWorkspaceStore(options: {
       runId: queryId,
       sessionId,
       engine: 'council_pro',
-      routingPolicy,
+      routingPolicy: effectivePolicy,
       timestamp: new Date().toISOString(),
       userPrompt: `Review: ${turn.userPrompt}`,
       depthMode: 'deep',
@@ -696,7 +891,8 @@ export function useWorkspaceStore(options: {
         queryId,
         sessionId,
         turnId: turn.id,
-        routingPolicy,
+        routingPolicy: effectivePolicy,
+        reviewerModel: effectiveReviewer,
       });
 
       if (res?.ok) {
@@ -708,6 +904,8 @@ export function useWorkspaceStore(options: {
           contributions: res.contributions || [],
           reviewerDiff: res.reviewerDiff,
           uncertainties: res.uncertainties,
+          usedMemories: res.usedMemories,
+          containsLocalOnlyContext: res.containsLocalOnlyContext,
           resolvedModelLabel: res.resolvedModelLabel,
           resolvedProvider: res.resolvedProvider,
           usage: res.usage,
@@ -717,6 +915,7 @@ export function useWorkspaceStore(options: {
       } else {
         patchTurnAcrossState(sessionId, placeholderId, (t) => ({
           ...t,
+          containsLocalOnlyContext: res?.containsLocalOnlyContext,
           status: res?.cancelled ? 'stopped' : 'error',
           error: res?.cancelled ? undefined : res?.error || 'Review failed.',
         }));
@@ -728,6 +927,13 @@ export function useWorkspaceStore(options: {
         return copy;
       });
     }
+  };
+
+  const handleReviewLocally = async (turn: CouncilTurn) => {
+    const targetId = turn.reviewOfTurnId
+      ? activeSession?.turns.find((t) => t.id === turn.reviewOfTurnId) || turn
+      : turn;
+    await handleReviewTurn(targetId, true);
   };
 
   const handleOpenProject = async () => {
@@ -819,10 +1025,16 @@ export function useWorkspaceStore(options: {
     if (typeof window === 'undefined' || !window.electronAPI?.workspacePreviewContext) return null;
     const preview = await window.electronAPI.workspacePreviewContext({
       query: queryText,
+      sessionId: activeSession?.id,
+      engine: selectedEngine,
+      routingPolicy,
+      responseLength,
+      disableMemory: !useMemory,
       attachments: attachedPaths,
       includeProjectSearch,
     });
     setOutboundPreview(preview);
+    setPreviewStaleNotice('');
     return preview;
   };
 
@@ -867,7 +1079,21 @@ export function useWorkspaceStore(options: {
     includeProjectSearch,
     setIncludeProjectSearch,
     outboundPreview,
+    previewStaleNotice,
     refreshOutboundPreview,
+    useMemory,
+    setUseMemory,
+    memorySnapshot,
+    saveMemoryDraft,
+    saveMemoryModalOpen,
+    setSaveMemoryModalOpen,
+    openSaveToMemoryModal,
+    handleLinkSessionToActiveProject,
+    handleSaveMemoryItem,
+    handleToggleMemoryItem,
+    handleDeleteMemoryItem,
+    handleSaveCustomInstructions,
+    handleRelinkMemoryProject,
     selectedEngine,
     setSelectedEngine,
     routingPolicy,
@@ -909,8 +1135,10 @@ export function useWorkspaceStore(options: {
     handleUpdateSettings,
     handleSendPrompt,
     handleContinueTurn,
+    handleContinueLocally,
     handleAbortActiveRun,
     handleReviewTurn,
+    handleReviewLocally,
     handleOpenProject,
     handleCloseProject,
     handleSelectAttachments,
