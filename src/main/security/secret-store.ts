@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 
-export type SecretKeyName = 'groqApiKey' | 'openrouterApiKey';
+export type SecretKeyName = 'groqApiKey' | 'openrouterApiKey' | 'customApiKey';
 
 export interface SafeStorageLike {
   isEncryptionAvailable(): boolean;

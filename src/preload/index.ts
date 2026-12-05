@@ -69,11 +69,13 @@ const api: IElectronAPI = {
   sessionRename: (id: string, newTitle: string) => ipcRenderer.invoke('session:rename', { id, newTitle }),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (settings) => ipcRenderer.invoke('settings:set', settings),
-  settingsTestProvider: (provider, apiKey?: string, baseUrl?: string) =>
-    ipcRenderer.invoke('settings:test-provider', { provider, apiKey, baseUrl }),
+  settingsTestProvider: (provider, apiKey?: string, baseUrl?: string, modelId?: string) =>
+    ipcRenderer.invoke('settings:test-provider', { provider, apiKey, baseUrl, modelId }),
   modelsGetAvailability: (keys) =>
     ipcRenderer.invoke('models:get-availability', keys),
   ollamaCheckStatus: (baseUrl?: string) => ipcRenderer.invoke('ollama:check-status', baseUrl),
+  ollamaPullModel: (modelName: string, baseUrl?: string) =>
+    ipcRenderer.invoke('ollama:pull-model', { modelName, baseUrl }),
   workspaceGetProject: () => ipcRenderer.invoke('workspace:get-project'),
   workspaceOpenProject: () => ipcRenderer.invoke('workspace:open-project'),
   workspaceSetProject: (dirPath: string | null) => ipcRenderer.invoke('workspace:set-project', dirPath),

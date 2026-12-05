@@ -244,4 +244,42 @@ export class OllamaProvider {
       };
     }
   }
+
+  /** Pulls a model into the local Ollama daemon via POST /api/pull (loopback-enforced). */
+  public async pullModel(
+    modelName: string,
+    baseUrl?: string,
+    requireLoopback = true
+  ): Promise<{ ok: boolean; model?: string; status?: string; error?: string }> {
+    const cleanModel = String(modelName || '').trim();
+    if (!cleanModel) {
+      return { ok: false, error: 'Model tag is required (e.g. deepseek-r1:7b).' };
+    }
+    let target: string;
+    try {
+      target = normalizeOllamaBaseUrl(baseUrl || this.baseUrl, requireLoopback).url;
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Invalid or non-loopback Ollama URL.' };
+    }
+
+    try {
+      const { data } = await fetchJson<any>({
+        url: `${target}/api/pull`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: { name: cleanModel, stream: false },
+        timeoutMs: 600_000,
+        retries: 0,
+        provider: 'ollama',
+        rejectRedirects: true,
+      });
+      return { ok: true, model: cleanModel, status: String(data?.status || 'success') };
+    } catch (err: any) {
+      return {
+        ok: false,
+        model: cleanModel,
+        error: err?.message || `Failed to pull "${cleanModel}" from Ollama at ${target}. Ensure Ollama is installed and running.`,
+      };
+    }
+  }
 }

@@ -21,11 +21,13 @@ import { computeDecisionPacketHash } from '../shared/schema';
 import {
   DEFAULT_COUNCIL_MEMBERS,
   getModel,
+  isCustomEngine,
   isFree,
   isOllamaEngine,
   isPolicyAllowed,
   resolveModelKey,
   type ModelKey,
+  type ModelProvider,
 } from '../shared/models';
 import type {
   AppMetadata,
@@ -150,6 +152,10 @@ let appSettings: UniversalAppSettings = {
   routingPolicy: 'free_cloud',
   ollamaBaseUrl: 'http://127.0.0.1:11434',
   ollamaModel: '',
+  customProviderPreset: 'nvidia_nim',
+  customBaseUrl: 'https://integrate.api.nvidia.com/v1',
+  customModelId: 'deepseek-ai/deepseek-r1',
+  customIsPaid: false,
   monthlyCloudCapUsd: 5,
   monthlyCloudSpendUsd: 0,
   monthlyCloudUsageMonth: currentUsageMonth(),
@@ -186,7 +192,15 @@ function loadNonSecretSettings(): void {
       if (fs.existsSync(candidate)) {
         const stored = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
         if (stored && typeof stored === 'object') {
-          const { groqApiKey: _g, openrouterApiKey: _o, groqApiKeyMask: _gm, openrouterApiKeyMask: _om, ...safe } = stored;
+          const {
+            groqApiKey: _g,
+            openrouterApiKey: _o,
+            customApiKey: _c,
+            groqApiKeyMask: _gm,
+            openrouterApiKeyMask: _om,
+            customApiKeyMask: _cm,
+            ...safe
+          } = stored;
           appSettings = { ...appSettings, ...safe };
         }
       }
@@ -221,13 +235,19 @@ function ensureSecretsInitialized(): void {
   }
   const readyKeys = getEffectiveKeys();
   fastApiManager.updateKeys(readyKeys.groqKey, readyKeys.openrouterKey, appSettings.ollamaBaseUrl);
+  fastApiManager.updateCustomProvider({
+    baseUrl: appSettings.customBaseUrl,
+    apiKey: readyKeys.customKey,
+    modelId: appSettings.customModelId,
+  });
 }
 
-function getEffectiveKeys(): { groqKey: string; openrouterKey: string } {
+function getEffectiveKeys(): { groqKey: string; openrouterKey: string; customKey: string } {
   if (app?.isReady?.()) ensureSecretsInitialized();
   return {
     groqKey: secretStore.getSecret('groqApiKey') || normalizeSecretInput(process.env.GROQ_API_KEY),
     openrouterKey: secretStore.getSecret('openrouterApiKey') || normalizeSecretInput(process.env.OPENROUTER_API_KEY),
+    customKey: secretStore.getSecret('customApiKey') || normalizeSecretInput(process.env.OMNIFREE_CUSTOM_API_KEY),
   };
 }
 
@@ -235,6 +255,7 @@ function getSafeRendererSettings(): UniversalAppSettings {
   const keys = getEffectiveKeys();
   const groqMask = maskSecret(keys.groqKey);
   const openrouterMask = maskSecret(keys.openrouterKey);
+  const customMask = maskSecret(keys.customKey);
   return {
     developerMode: appSettings.developerMode,
     theme: appSettings.theme,
@@ -244,6 +265,10 @@ function getSafeRendererSettings(): UniversalAppSettings {
     routingPolicy: appSettings.routingPolicy || 'free_cloud',
     ollamaBaseUrl: appSettings.ollamaBaseUrl || 'http://127.0.0.1:11434',
     ollamaModel: appSettings.ollamaModel || '',
+    customProviderPreset: appSettings.customProviderPreset || 'nvidia_nim',
+    customBaseUrl: appSettings.customBaseUrl ?? 'https://integrate.api.nvidia.com/v1',
+    customModelId: appSettings.customModelId ?? 'deepseek-ai/deepseek-r1',
+    customIsPaid: Boolean(appSettings.customIsPaid),
     monthlyCloudCapUsd: appSettings.monthlyCloudCapUsd ?? 5,
     monthlyCloudSpendUsd: appSettings.monthlyCloudSpendUsd ?? 0,
     monthlyCloudUsageMonth: appSettings.monthlyCloudUsageMonth || currentUsageMonth(),
@@ -253,8 +278,10 @@ function getSafeRendererSettings(): UniversalAppSettings {
     billingStatus: stripeBilling.getStatus(),
     groqApiKeyConfigured: Boolean(keys.groqKey),
     openrouterApiKeyConfigured: Boolean(keys.openrouterKey),
+    customApiKeyConfigured: Boolean(keys.customKey),
     groqApiKeyMask: groqMask,
     openrouterApiKeyMask: openrouterMask,
+    customApiKeyMask: customMask,
     secretStorageStatus: secretStore.getStatus(),
   };
 }
@@ -277,9 +304,12 @@ function isPaidEngine(engine: string): boolean {
   return key ? !isFree(key) : false;
 }
 
-function hasApiKeyForProvider(provider: 'groq' | 'openrouter'): boolean {
+function hasApiKeyForProvider(provider: ModelProvider): boolean {
   const keys = getEffectiveKeys();
-  return provider === 'groq' ? Boolean(keys.groqKey) : Boolean(keys.openrouterKey);
+  if (provider === 'groq') return Boolean(keys.groqKey);
+  if (provider === 'openrouter') return Boolean(keys.openrouterKey);
+  if (provider === 'custom') return Boolean(appSettings.customBaseUrl && (appSettings.customModelId || '').trim());
+  return true;
 }
 
 function resolveCouncilModels(selectedModels?: Array<string | null | undefined>): ModelKey[] {
@@ -301,7 +331,12 @@ function resolveCouncilModels(selectedModels?: Array<string | null | undefined>)
 }
 
 const initialKeys = getEffectiveKeys();
-fastApiManager.updateKeys(initialKeys.groqKey, initialKeys.openrouterKey);
+fastApiManager.updateKeys(initialKeys.groqKey, initialKeys.openrouterKey, appSettings.ollamaBaseUrl);
+fastApiManager.updateCustomProvider({
+  baseUrl: appSettings.customBaseUrl,
+  apiKey: initialKeys.customKey,
+  modelId: appSettings.customModelId,
+});
 
 let currentOrchestrator: ConsensusOrchestrator | null = null;
 
@@ -1098,7 +1133,16 @@ handleRendererRequest('omni:query', async (_event, params: {
   const depthMode = params.depthMode || appSettings.defaultDepthMode;
   const leadModel = params.leadModel || appSettings.defaultLeadModel;
 
-  if (!isCouncil && !isOllamaEngine(params.engine)) {
+  if (isCustomEngine(params.engine)) {
+    if (routingPolicy === 'free_cloud' && appSettings.customIsPaid) {
+      return {
+        ok: false,
+        queryId,
+        sessionId: params.sessionId,
+        error: 'Custom endpoint is marked paid and blocked by the "Free cloud allowed" routing policy.',
+      };
+    }
+  } else if (!isCouncil && !isOllamaEngine(params.engine)) {
     const resolvedModel = resolveModelKey(params.engine);
     if (resolvedModel && !isPolicyAllowed(routingPolicy, getModel(resolvedModel).provider, getModel(resolvedModel).tier)) {
       const label = routingPolicy === 'local_only' ? 'Local only' : 'Free cloud allowed';
@@ -1247,6 +1291,10 @@ handleRendererRequest('omni:query', async (_event, params: {
         openrouterKey: keys.openrouterKey,
         ollamaBaseUrl: appSettings.ollamaBaseUrl,
         ollamaModel: appSettings.ollamaModel,
+        customBaseUrl: appSettings.customBaseUrl,
+        customApiKey: keys.customKey,
+        customModelId: appSettings.customModelId,
+        customIsPaid: Boolean(appSettings.customIsPaid),
         signal: controller.signal,
         onDelta: (delta) => emit({ phase: 'delta', text: delta }),
       });
@@ -1389,7 +1437,8 @@ handleRendererRequest('settings:get', async () => {
 handleRendererRequest('settings:set', async (_event, updates: Partial<UniversalAppSettings>) => {
   if (!updates || typeof updates !== 'object') throw new Error('Invalid settings.');
   if ((updates.groqApiKey !== undefined && typeof updates.groqApiKey !== 'string')
-    || (updates.openrouterApiKey !== undefined && typeof updates.openrouterApiKey !== 'string')) {
+    || (updates.openrouterApiKey !== undefined && typeof updates.openrouterApiKey !== 'string')
+    || (updates.customApiKey !== undefined && typeof updates.customApiKey !== 'string')) {
     throw new Error('Invalid API key.');
   }
   if ('groqApiKey' in updates && updates.groqApiKey !== undefined) {
@@ -1398,14 +1447,20 @@ handleRendererRequest('settings:set', async (_event, updates: Partial<UniversalA
   if ('openrouterApiKey' in updates && updates.openrouterApiKey !== undefined) {
     secretStore.setSecret('openrouterApiKey', updates.openrouterApiKey);
   }
+  if ('customApiKey' in updates && updates.customApiKey !== undefined) {
+    secretStore.setSecret('customApiKey', updates.customApiKey);
+  }
 
   const {
     groqApiKey: _g,
     openrouterApiKey: _o,
+    customApiKey: _c,
     groqApiKeyConfigured: _gc,
     openrouterApiKeyConfigured: _oc,
+    customApiKeyConfigured: _cc,
     groqApiKeyMask: _gm,
     openrouterApiKeyMask: _om,
+    customApiKeyMask: _cm,
     secretStorageStatus: _ss,
     ...nonSecretUpdates
   } = updates;
@@ -1413,6 +1468,11 @@ handleRendererRequest('settings:set', async (_event, updates: Partial<UniversalA
   appSettings = { ...appSettings, ...nonSecretUpdates };
   const keys = getEffectiveKeys();
   fastApiManager.updateKeys(keys.groqKey, keys.openrouterKey, appSettings.ollamaBaseUrl);
+  fastApiManager.updateCustomProvider({
+    baseUrl: appSettings.customBaseUrl,
+    apiKey: keys.customKey,
+    modelId: appSettings.customModelId,
+  });
   cloudSpendGuard.configure({
     monthlyCapUsd: appSettings.monthlyCloudCapUsd ?? 5,
     estimatedSpendUsd: appSettings.monthlyCloudSpendUsd ?? 0,
@@ -1422,27 +1482,55 @@ handleRendererRequest('settings:set', async (_event, updates: Partial<UniversalA
   return getSafeRendererSettings();
 });
 
-handleRendererRequest('settings:test-provider', async (_event, params: { provider: RuntimeProvider; apiKey?: string; baseUrl?: string }) => {
-  if (!params || (params.provider !== 'groq' && params.provider !== 'openrouter' && params.provider !== 'ollama')) {
+handleRendererRequest('settings:test-provider', async (
+  _event,
+  params: { provider: RuntimeProvider; apiKey?: string; baseUrl?: string; modelId?: string }
+) => {
+  if (
+    !params
+    || (params.provider !== 'groq' && params.provider !== 'openrouter' && params.provider !== 'ollama' && params.provider !== 'custom')
+  ) {
     return { ok: false, provider: params?.provider, models: [], error: 'Unknown provider.' };
   }
   const keys = getEffectiveKeys();
-  const effectiveKey = normalizeSecretInput(params.apiKey) || (params.provider === 'groq' ? keys.groqKey : keys.openrouterKey);
-  const baseUrl = params.baseUrl || appSettings.ollamaBaseUrl;
-  return fastApiManager.testProvider(params.provider, effectiveKey, baseUrl);
+  const effectiveKey = normalizeSecretInput(params.apiKey)
+    || (params.provider === 'groq' ? keys.groqKey : params.provider === 'openrouter' ? keys.openrouterKey : keys.customKey);
+  const baseUrl = params.baseUrl || (params.provider === 'custom' ? appSettings.customBaseUrl : appSettings.ollamaBaseUrl);
+  const modelId = params.modelId || appSettings.customModelId;
+  return fastApiManager.testProvider(params.provider, effectiveKey, baseUrl, modelId);
 });
 
-handleRendererRequest('models:get-availability', async (_event, keys?: { groqKey?: string; openrouterKey?: string; ollamaBaseUrl?: string }) => {
+handleRendererRequest('models:get-availability', async (
+  _event,
+  keys?: { groqKey?: string; openrouterKey?: string; ollamaBaseUrl?: string; customApiKey?: string; customBaseUrl?: string; customModelId?: string }
+) => {
   const effective = getEffectiveKeys();
   return fastApiManager.getModelAvailability({
     groqKey: normalizeSecretInput(keys?.groqKey) || effective.groqKey,
     openrouterKey: normalizeSecretInput(keys?.openrouterKey) || effective.openrouterKey,
     ollamaBaseUrl: keys?.ollamaBaseUrl || appSettings.ollamaBaseUrl,
+    customApiKey: normalizeSecretInput(keys?.customApiKey) || effective.customKey,
+    customBaseUrl: keys?.customBaseUrl || appSettings.customBaseUrl,
+    customModelId: keys?.customModelId || appSettings.customModelId,
   });
 });
 
 handleRendererRequest('ollama:check-status', async (_event, baseUrl?: string) => {
   return fastApiManager.checkOllamaStatus(baseUrl || appSettings.ollamaBaseUrl);
+});
+
+handleRendererRequest('ollama:pull-model', async (_event, params: { modelName: string; baseUrl?: string }) => {
+  if (!params?.modelName || typeof params.modelName !== 'string') {
+    return { ok: false, error: 'Model name is required.' };
+  }
+  const baseUrl = params.baseUrl || appSettings.ollamaBaseUrl;
+  const result = await fastApiManager.pullOllamaModel(params.modelName, baseUrl);
+  if (result.ok) {
+    const normalized = params.modelName.trim();
+    appSettings.ollamaModel = normalized;
+    persistNonSecretSettings();
+  }
+  return result;
 });
 
 handleRendererRequest('workspace:get-project', async () => {

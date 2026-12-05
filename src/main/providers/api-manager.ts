@@ -1,9 +1,11 @@
 import {
   MODEL_CATALOG,
   MODEL_KEYS,
+  extractCustomModelId,
   extractOllamaModelTag,
   getFallbackChain,
   getModel,
+  isCustomEngine,
   isOllamaEngine,
   isPolicyAllowed,
   resolveModelKey,
@@ -17,6 +19,7 @@ import type { OllamaStatus } from '../../shared/types';
 import { GroqProvider } from './groq-provider';
 import { OpenRouterProvider } from './openrouter-provider';
 import { OllamaProvider, normalizeOllamaBaseUrl } from './ollama-provider';
+import { CustomOpenAiProvider } from './custom-provider';
 import { CloudSpendGuard } from '../billing/cloud-spend-guard';
 import type { ApiErrorCode, ChatMessage } from './http-client';
 
@@ -34,6 +37,10 @@ export interface ModelQueryOptions {
   openrouterKey?: string;
   ollamaBaseUrl?: string;
   ollamaModel?: string;
+  customBaseUrl?: string;
+  customApiKey?: string;
+  customModelId?: string;
+  customIsPaid?: boolean;
   signal?: AbortSignal;
   onDelta?: (delta: string, accumulated: string) => void;
 }
@@ -76,12 +83,14 @@ export class FastApiManager {
   private groq: GroqProvider;
   private openrouter: OpenRouterProvider;
   private ollama: OllamaProvider;
+  private custom: CustomOpenAiProvider;
   private spendGuard: CloudSpendGuard;
 
   constructor(groqKey?: string, openrouterKey?: string, ollamaBaseUrl?: string, spendGuard?: CloudSpendGuard) {
     this.groq = new GroqProvider(groqKey);
     this.openrouter = new OpenRouterProvider(openrouterKey);
     this.ollama = new OllamaProvider(ollamaBaseUrl);
+    this.custom = new CustomOpenAiProvider();
     this.spendGuard = spendGuard || new CloudSpendGuard({ monthlyCapUsd: 0 });
   }
 
@@ -91,6 +100,10 @@ export class FastApiManager {
 
   public configureSpendGuard(options: { monthlyCapUsd?: number; estimatedSpendUsd?: number; usageMonth?: string }): void {
     this.spendGuard.configure(options);
+  }
+
+  public updateCustomProvider(options: { baseUrl?: string; apiKey?: string; modelId?: string }): void {
+    this.custom.configure(options);
   }
 
   public updateKeys(groqKey?: string, openrouterKey?: string, ollamaBaseUrl?: string): void {
@@ -107,7 +120,19 @@ export class FastApiManager {
     return this.ollama.checkStatus(baseUrl);
   }
 
-  public async testProvider(provider: ModelProvider, apiKey?: string, baseUrl?: string): Promise<ProviderTestResult> {
+  public async pullOllamaModel(
+    modelName: string,
+    baseUrl?: string
+  ): Promise<{ ok: boolean; model?: string; status?: string; error?: string }> {
+    return this.ollama.pullModel(modelName, baseUrl, true);
+  }
+
+  public async testProvider(
+    provider: ModelProvider,
+    apiKey?: string,
+    baseUrl?: string,
+    modelId?: string
+  ): Promise<ProviderTestResult> {
     if (provider === 'ollama') {
       const status = await this.ollama.checkStatus(baseUrl);
       return {
@@ -116,6 +141,17 @@ export class FastApiManager {
         models: status.models.map((m) => m.id),
         error: status.error,
         code: status.ok ? undefined : 'NETWORK',
+      };
+    }
+
+    if (provider === 'custom') {
+      const res = await this.custom.testConnection({ baseUrl, apiKey, modelId });
+      return {
+        ok: res.ok,
+        provider: 'custom',
+        models: res.models,
+        error: res.error,
+        code: res.code,
       };
     }
 
@@ -144,14 +180,22 @@ export class FastApiManager {
     groqKey?: string;
     openrouterKey?: string;
     ollamaBaseUrl?: string;
+    customApiKey?: string;
+    customBaseUrl?: string;
+    customModelId?: string;
   }): Promise<ModelAvailability[]> {
-    const [groqTest, openrouterTest, ollamaStatus] = await Promise.all([
+    const customCfg = this.custom.getConfig();
+    const hasCustomUrl = Boolean((keys?.customBaseUrl ?? customCfg.baseUrl).trim());
+    const [groqTest, openrouterTest, ollamaStatus, customTest] = await Promise.all([
       this.testProvider('groq', keys?.groqKey),
       this.testProvider('openrouter', keys?.openrouterKey),
       this.ollama.checkStatus(keys?.ollamaBaseUrl),
+      hasCustomUrl
+        ? this.testProvider('custom', keys?.customApiKey, keys?.customBaseUrl, keys?.customModelId)
+        : Promise.resolve(null),
     ]);
 
-    const availableIds = new Map<Exclude<ModelProvider, 'ollama'>, Set<string>>();
+    const availableIds = new Map<'groq' | 'openrouter', Set<string>>();
     if (groqTest.ok) availableIds.set('groq', new Set(groqTest.models));
     if (openrouterTest.ok) availableIds.set('openrouter', new Set(openrouterTest.models));
 
@@ -189,7 +233,21 @@ export class FastApiManager {
       available: true,
     }));
 
-    return [...localRows, ...cloudRows];
+    const customRows: ModelAvailability[] = [];
+    const customModel = (keys?.customModelId || customCfg.modelId).trim();
+    if (hasCustomUrl && customModel) {
+      customRows.push({
+        key: `custom:${customModel}`,
+        name: `${customModel} (Custom Endpoint)`,
+        provider: 'custom',
+        modelId: customModel,
+        tier: 'free',
+        available: customTest ? customTest.ok : null,
+        reason: customTest && !customTest.ok ? customTest.error : undefined,
+      });
+    }
+
+    return [...localRows, ...customRows, ...cloudRows];
   }
 
   public async queryModel(options: ModelQueryOptions): Promise<ModelQueryResult> {
@@ -311,6 +369,94 @@ export class FastApiManager {
         latencyMs: localResult.latencyMs,
         error: localResult.error || (localResult.ok ? 'Local model returned an empty answer.' : 'Ollama request failed.'),
         code: localResult.code || 'NETWORK',
+      };
+    }
+
+    if (isCustomEngine(requested)) {
+      const customCfg = this.custom.getConfig();
+      const targetModel = extractCustomModelId(requested) || options.customModelId || customCfg.modelId;
+      const targetBase = options.customBaseUrl || customCfg.baseUrl;
+      const requireLoopback = options.routingPolicy === 'local_only';
+
+      if (options.routingPolicy === 'free_cloud' && options.customIsPaid) {
+        return {
+          ok: false,
+          content: '',
+          modelKey: requested,
+          modelId: targetModel,
+          provider: 'custom',
+          name: `${targetModel || 'Custom Model'} (Paid Endpoint)`,
+          latencyMs: 0,
+          error: 'Custom endpoint is marked Paid and blocked under Free cloud allowed routing policy.',
+          code: 'BAD_REQUEST',
+        };
+      }
+
+      if (messages.length === 0) {
+        return {
+          ok: false,
+          content: '',
+          modelKey: requested,
+          modelId: targetModel,
+          provider: 'custom',
+          name: targetModel || 'Custom Endpoint',
+          latencyMs: 0,
+          error: 'Empty prompt.',
+          code: 'BAD_REQUEST',
+        };
+      }
+
+      const customRes = await this.custom.complete({
+        baseUrl: targetBase,
+        apiKey: options.customApiKey,
+        model: targetModel,
+        messages,
+        temperature: options.temperature ?? 0.5,
+        maxTokens: options.maxTokens ?? 4096,
+        requireLoopback,
+        signal: options.signal,
+        onDelta: options.onDelta,
+      });
+
+      if (options.signal?.aborted || customRes.code === 'ABORTED') {
+        return {
+          ok: false,
+          content: '',
+          modelKey: `custom:${targetModel}`,
+          modelId: targetModel,
+          provider: 'custom',
+          name: targetModel || 'Custom Endpoint',
+          latencyMs: customRes.latencyMs,
+          error: 'Request aborted by user.',
+          code: 'ABORTED',
+        };
+      }
+
+      if (customRes.ok && customRes.content?.trim()) {
+        return {
+          ok: true,
+          content: customRes.content,
+          modelKey: `custom:${targetModel}`,
+          modelId: customRes.model || targetModel,
+          provider: 'custom',
+          name: `${targetModel} (Custom Endpoint)`,
+          latencyMs: customRes.latencyMs,
+          usage: customRes.usage,
+          usedFallback: false,
+          warnings: [],
+        };
+      }
+
+      return {
+        ok: false,
+        content: '',
+        modelKey: `custom:${targetModel}`,
+        modelId: targetModel,
+        provider: 'custom',
+        name: targetModel || 'Custom Endpoint',
+        latencyMs: customRes.latencyMs,
+        error: customRes.error || (customRes.ok ? 'Custom endpoint returned an empty answer.' : 'Custom request failed.'),
+        code: customRes.code || 'NETWORK',
       };
     }
 
