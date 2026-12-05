@@ -342,6 +342,8 @@ test('Theme tokens & UI guards: slate WCAG AA palette, Bangla fonts, IME Enter g
   const layout = fs.readFileSync(path.join(root, 'src/renderer/src/components/layout/ModernAppLayout.tsx'), 'utf-8');
   assert.doesNotMatch(layout, /Llama 3\.3 70B/);
   assert.match(layout, /setDraftPrompt/);
+  assert.match(layout, /showIcon=\{false\}/);
+  assert.doesNotMatch(layout, /Models &amp; Settings/);
 
   const tokens = parseInlines('line1<br>line2<br/>line3');
   assert.equal(tokens.filter((t) => t.type === 'br').length, 2);

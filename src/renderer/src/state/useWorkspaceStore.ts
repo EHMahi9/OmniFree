@@ -191,6 +191,17 @@ export function useWorkspaceStore(options: {
     if (typeof window === 'undefined' || !window.electronAPI?.sessionList) return;
     const list = await window.electronAPI.sessionList();
     setSessions(list);
+    if (activeSessionIdRef.current) {
+      const updated = list.find((item) => item.id === activeSessionIdRef.current);
+      if (updated) {
+        setActiveSession((prev) => (prev && prev.id === updated.id && prev.title !== updated.title ? { ...prev, title: updated.title } : prev));
+        setSessionCache((prev) => {
+          const cached = prev[updated.id];
+          if (!cached || cached.title === updated.title) return prev;
+          return { ...prev, [updated.id]: { ...cached, title: updated.title } };
+        });
+      }
+    }
     if (list.length > 0 && !activeSessionIdRef.current) {
       await selectSession(list[0].id);
     } else if (list.length === 0 && !activeSessionIdRef.current) {

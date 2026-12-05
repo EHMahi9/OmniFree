@@ -2,6 +2,7 @@ import React from 'react';
 
 interface OmniFreeLogoProps {
   size?: number | 'sm' | 'md' | 'lg' | 'hero';
+  showIcon?: boolean;
   showLockup?: boolean;
   glow?: boolean;
   className?: string;
@@ -9,6 +10,7 @@ interface OmniFreeLogoProps {
 
 export const OmniFreeLogo: React.FC<OmniFreeLogoProps> = ({
   size = 'md',
+  showIcon = true,
   showLockup = true,
   glow = true,
   className = '',
@@ -48,6 +50,7 @@ export const OmniFreeLogo: React.FC<OmniFreeLogoProps> = ({
       }}
     >
       {/* 1. Tripartite Infinity Mark (Concept 2 Geometry + Tripartite Aurora Palette) */}
+      {showIcon && (
       <svg
         width={iconDimension}
         height={iconDimension}
@@ -96,6 +99,7 @@ export const OmniFreeLogo: React.FC<OmniFreeLogoProps> = ({
         <polygon points="52,18 55,25 62,28 55,31 52,38 49,31 42,28 49,25" fill="#38bdf8" />
         <circle cx="52" cy="28" r="1.5" fill="#ffffff" />
       </svg>
+      )}
 
       {/* 2. Strategy 3: The High-Tech Capsule Lockup */}
       {showLockup && (

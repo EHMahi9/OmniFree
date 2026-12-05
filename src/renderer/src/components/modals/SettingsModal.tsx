@@ -861,6 +861,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {activeTab === 'labs' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', fontSize: '13.5px' }}>
+              <div style={{ padding: '14px', borderRadius: '8px', border: '1px solid var(--omni-border)', background: 'var(--omni-bg)', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div style={{ fontWeight: 600 }}>Access &amp; Plan Mode</div>
+                <div style={{ color: 'var(--omni-text-muted)' }}>
+                  Active Access:{' '}
+                  <strong style={{ color: settings.developerMode ? 'var(--omni-success)' : 'var(--omni-text)' }}>
+                    {settings.developerMode ? 'Owner Access (Developer Mode unlocked)' : billingStatus.planName}
+                  </strong>
+                </div>
+              </div>
+
               <div style={{ padding: '14px', borderRadius: '8px', border: '1px solid var(--omni-border)', background: 'var(--omni-bg)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div style={{ fontWeight: 600, color: 'var(--omni-warning)' }}>Demo Billing Prototype</div>
                 <div style={{ color: 'var(--omni-text-muted)' }}>

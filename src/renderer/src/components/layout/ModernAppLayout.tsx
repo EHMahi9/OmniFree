@@ -78,15 +78,12 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
     },
   ];
 
-  const statusBadgeText = developerMode
-    ? 'Owner Access'
-    : store.routingPolicy === 'local_only'
-      ? 'Local Only'
-      : store.billingStatus.isSubscribed
-        ? 'Demo Council Pro'
-        : (store.billingStatus.creditsRemaining ?? 0) > 0
-          ? `Demo Credits: ${store.billingStatus.creditsRemaining}`
-          : 'Free Route';
+  const headerContextTitle = (() => {
+    const title = store.activeSession?.title?.trim();
+    if (title && title !== 'New Discussion') return title;
+    if (store.projectSummary?.name) return store.projectSummary.name;
+    return '';
+  })();
 
   return (
     <div
@@ -179,55 +176,29 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
               {store.isSidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
             </button>
             {store.isSidebarCollapsed && (
-              <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0, paddingRight: '4px', borderRight: '1px solid var(--omni-border-subtle)' }}>
-                <OmniFreeLogo size={18} showLockup={true} />
+              <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0, paddingRight: '4px' }}>
+                <OmniFreeLogo size="sm" showIcon={false} showLockup={true} />
               </div>
             )}
-            <span
-              style={{
-                fontSize: '14px',
-                fontWeight: 600,
-                color: 'var(--omni-text)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {store.activeSession?.title || 'OmniFree Workspace'}
-            </span>
+            {headerContextTitle && (
+              <span
+                style={{
+                  fontSize: '13.5px',
+                  fontWeight: 500,
+                  color: 'var(--omni-text-secondary)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  paddingLeft: store.isSidebarCollapsed ? '6px' : '0',
+                  borderLeft: store.isSidebarCollapsed ? '1px solid var(--omni-border-subtle)' : 'none',
+                }}
+              >
+                {headerContextTitle}
+              </span>
+            )}
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <span
-              style={{
-                fontSize: '12px',
-                padding: '3px 9px',
-                borderRadius: '999px',
-                background: 'var(--omni-accent-bg)',
-                color: 'var(--omni-accent)',
-                border: '1px solid var(--omni-accent-border)',
-                fontWeight: 600,
-              }}
-            >
-              {statusBadgeText}
-            </span>
-
-            <button
-              type="button"
-              onClick={() => store.setOnboardingOpen(true)}
-              style={{
-                background: 'transparent',
-                border: '1px solid var(--omni-border)',
-                color: 'var(--omni-text-muted)',
-                borderRadius: '6px',
-                padding: '5px 10px',
-                fontSize: '13px',
-                cursor: 'pointer',
-              }}
-            >
-              Setup
-            </button>
-
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <button
               type="button"
               onClick={() => store.setInspectorOpen((prev) => !prev)}
@@ -244,26 +215,6 @@ export const ModernAppLayout: React.FC<ModernAppLayoutProps> = ({
               }}
             >
               Inspector
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                store.setSettingsInitialTab('models');
-                store.setSettingsOpen(true);
-              }}
-              style={{
-                background: 'transparent',
-                border: '1px solid var(--omni-border)',
-                color: 'var(--omni-text)',
-                borderRadius: '6px',
-                padding: '5px 10px',
-                fontSize: '13px',
-                fontWeight: 500,
-                cursor: 'pointer',
-              }}
-            >
-              Models &amp; Settings
             </button>
           </div>
         </header>
