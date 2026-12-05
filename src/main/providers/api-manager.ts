@@ -45,6 +45,7 @@ export interface ModelQueryOptions {
   customModelId?: string;
   customIsPaid?: boolean;
   signal?: AbortSignal;
+  onBeforeFallback?: (candidate: { key: string; modelId: string; provider: string; name: string }) => string | null;
   onDelta?: (delta: string, accumulated: string) => void;
 }
 
@@ -555,6 +556,20 @@ export class FastApiManager {
 
       const key = chain[index];
       const model = getModel(key);
+      if (index > 0 && options.onBeforeFallback) {
+        const blockReason = options.onBeforeFallback({
+          key,
+          modelId: model.modelId,
+          provider: model.provider,
+          name: model.name,
+        });
+        if (blockReason) {
+          warnings.push(`${model.name}: ${blockReason}`);
+          lastError = blockReason;
+          lastCode = 'BAD_REQUEST';
+          break;
+        }
+      }
       const client = model.provider === 'groq' ? this.groq : this.openrouter;
       const apiKey = model.provider === 'groq' ? options.groqKey : options.openrouterKey;
 

@@ -74,7 +74,7 @@ export class SessionManager {
     }
   }
 
-  public listSessions(): Array<{ id: string; title: string; createdAt: string; updatedAt: string; turnCount: number }> {
+  public listSessions(): Array<{ id: string; title: string; projectPath?: string; createdAt: string; updatedAt: string; turnCount: number }> {
     this.ensureDirectory();
     try {
       const files = fs.readdirSync(this.sessionsDir).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
@@ -87,6 +87,7 @@ export class SessionManager {
           return {
             id: data.id,
             title: data.title || 'Untitled Session',
+            projectPath: data.projectPath,
             createdAt: data.createdAt,
             updatedAt: data.updatedAt || data.createdAt,
             turnCount: Array.isArray(data.turns) ? data.turns.length : 0,
@@ -94,7 +95,7 @@ export class SessionManager {
         } catch {
           return null;
         }
-      }).filter(Boolean) as Array<{ id: string; title: string; createdAt: string; updatedAt: string; turnCount: number }>;
+      }).filter(Boolean) as Array<{ id: string; title: string; projectPath?: string; createdAt: string; updatedAt: string; turnCount: number }>;
 
       return list.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     } catch (err) {
@@ -123,13 +124,25 @@ export class SessionManager {
     }
   }
 
-  public createSession(title = 'New Discussion'): UniversalChatSession {
+  private normalizeProject(projectPath?: string | null): string | undefined {
+    if (typeof projectPath !== 'string' || !projectPath.trim()) return undefined;
+    const resolved = path.resolve(projectPath.trim());
+    try {
+      if (fs.existsSync(resolved)) {
+        return fs.realpathSync(resolved);
+      }
+    } catch {}
+    return resolved;
+  }
+
+  public createSession(title = 'New Discussion', projectPath?: string): UniversalChatSession {
     this.ensureDirectory();
     const now = new Date().toISOString();
     const id = `session-${randomUUID()}`;
     const newSession: UniversalChatSession = {
       id,
       title,
+      projectPath: this.normalizeProject(projectPath),
       createdAt: now,
       updatedAt: now,
       turns: [],
@@ -137,6 +150,14 @@ export class SessionManager {
 
     this.saveSession(newSession);
     return newSession;
+  }
+
+  public linkSessionProject(id: string, projectPath: string | null): UniversalChatSession | null {
+    const session = this.getSession(id);
+    if (!session) return null;
+    session.projectPath = this.normalizeProject(projectPath);
+    this.saveSession(session);
+    return session;
   }
 
   public saveSession(session: UniversalChatSession): void {

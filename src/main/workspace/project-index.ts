@@ -209,13 +209,25 @@ function isIndexableFilename(name: string): boolean {
   return TEXT_EXTENSIONS.has(ext);
 }
 
-function tokenizeQuery(query: string): string[] {
-  const matches = query.toLowerCase().match(/[\p{L}\p{N}_./-]{2,}/gu) || [];
+export function tokenizeQuery(query: string): string[] {
+  const normalized = String(query || '').normalize('NFC').toLowerCase();
+  const matches = normalized.match(/[\p{L}\p{M}\p{N}_./-]{2,}/gu) || [];
   const deduped: string[] = [];
   for (const token of matches) {
     if (!deduped.includes(token)) deduped.push(token);
   }
   return deduped.slice(0, 12);
+}
+
+export function normalizeProjectRoot(dirPath?: string | null): string | undefined {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return undefined;
+  const resolved = path.resolve(dirPath.trim());
+  try {
+    if (fs.existsSync(resolved)) {
+      return fs.realpathSync(resolved);
+    }
+  } catch {}
+  return resolved;
 }
 
 /**
@@ -250,18 +262,81 @@ export class ProjectIndexService {
     return null;
   }
 
+  /**
+   * Validates any file path (attachment or memory source) checking raw + realpath sensitive segments
+   * as well as active project .gitignore exclusions when resolving inside or adjacent to a repo.
+   */
+  public validateExternalOrRepoPath(rawPath: string): { ok: boolean; canonicalPath?: string; reason?: string } {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) {
+      return { ok: false, reason: 'Empty file path.' };
+    }
+    const resolvedInput = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : this.rootPath
+        ? path.resolve(this.rootPath, rawPath)
+        : path.resolve(rawPath);
+
+    if (isSensitivePath(rawPath) || isSensitivePath(resolvedInput)) {
+      return { ok: false, reason: 'Path matches a restricted sensitive file or directory.' };
+    }
+    if (!fs.existsSync(resolvedInput)) {
+      return { ok: false, reason: 'File does not exist.' };
+    }
+    try {
+      const real = fs.realpathSync(resolvedInput);
+      if (!fs.statSync(real).isFile()) {
+        return { ok: false, reason: 'Selected path is not a regular file.' };
+      }
+      if (isSensitivePath(real)) {
+        return { ok: false, reason: 'Resolved symlink target points to a sensitive file or directory.' };
+      }
+
+      if (this.rootPath) {
+        const relReal = path.relative(this.rootPath, real).split(path.sep).join('/');
+        if (relReal && !relReal.startsWith('..') && !path.isAbsolute(relReal)) {
+          if (this.isExcludedRelativePath(relReal, false)) {
+            return { ok: false, reason: 'Resolved path is excluded by .gitignore or sensitive path rules.' };
+          }
+        }
+        const relInput = path.relative(this.rootPath, resolvedInput).split(path.sep).join('/');
+        if (relInput && !relInput.startsWith('..') && !path.isAbsolute(relInput)) {
+          if (this.isExcludedRelativePath(relInput, false)) {
+            return { ok: false, reason: 'Path is excluded by .gitignore or sensitive path rules.' };
+          }
+        }
+      }
+
+      // Also check any .gitignore in immediate or parent ancestors up to 3 levels for external symlinks.
+      let probeDir = path.dirname(real);
+      for (let depth = 0; depth < 3; depth += 1) {
+        const giPath = path.join(probeDir, '.gitignore');
+        if (fs.existsSync(giPath)) {
+          const repoRules = parseGitignoreRules(giPath);
+          const relToRepo = path.relative(probeDir, real).split(path.sep).join('/');
+          if (relToRepo && !relToRepo.startsWith('..') && matchesGitignore(repoRules, relToRepo, false)) {
+            return { ok: false, reason: 'Resolved path is excluded by its repository .gitignore.' };
+          }
+          break;
+        }
+        const parent = path.dirname(probeDir);
+        if (!parent || parent === probeDir) break;
+        probeDir = parent;
+      }
+
+      return { ok: true, canonicalPath: real };
+    } catch {
+      return { ok: false, reason: 'Failed to resolve file path safely.' };
+    }
+  }
+
   /** Registers files explicitly selected by the user through the main-process OS file dialog. */
   public authorizeAttachments(filePaths: string[]): string[] {
     const accepted: string[] = [];
     for (const rawPath of filePaths) {
-      if (typeof rawPath !== 'string' || !rawPath.trim() || !fs.existsSync(rawPath)) continue;
-      try {
-        const real = fs.realpathSync(rawPath);
-        if (!fs.statSync(real).isFile()) continue;
-        if (isSensitivePath(path.basename(real))) continue;
-        this.authorizedAttachments.add(real);
-        accepted.push(real);
-      } catch {}
+      const check = this.validateExternalOrRepoPath(rawPath);
+      if (!check.ok || !check.canonicalPath) continue;
+      this.authorizedAttachments.add(check.canonicalPath);
+      accepted.push(check.canonicalPath);
     }
     return accepted;
   }
@@ -658,17 +733,11 @@ export class ProjectIndexService {
       const inside = this.resolveSafePath(inputPath);
       if (inside) return inside;
     }
-    // External files (or excluded paths) are strictly gated behind main-process file-picker authorization.
-    if (fs.existsSync(inputPath)) {
-      try {
-        const real = fs.realpathSync(inputPath);
-        if (!this.authorizedAttachments.has(real)) return null;
-        if (isSensitivePath(path.basename(real))) return null;
-        return fs.statSync(real).isFile() ? real : null;
-      } catch {
-        return null;
-      }
-    }
-    return null;
+    // External files (or excluded paths) are strictly gated behind main-process file-picker authorization
+    // AND full raw/realpath sensitive + .gitignore validation.
+    const check = this.validateExternalOrRepoPath(inputPath);
+    if (!check.ok || !check.canonicalPath) return null;
+    if (!this.authorizedAttachments.has(check.canonicalPath)) return null;
+    return check.canonicalPath;
   }
 }

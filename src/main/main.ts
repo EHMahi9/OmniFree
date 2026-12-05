@@ -15,10 +15,16 @@ import { StripeBillingService } from './billing/stripe-service';
 import { CloudSpendGuard, currentUsageMonthKey } from './billing/cloud-spend-guard';
 import { FastApiManager } from './providers/api-manager';
 import { ProjectIndexService } from './workspace/project-index';
-import { CouncilEngine, buildBoundedHistoryMessages } from './consensus/council-engine';
+import { CouncilEngine } from './consensus/council-engine';
+import { MemoryStore } from './memory/memory-store';
+import {
+  buildPreviewResult,
+  prepareOutboundRequest,
+  runPreparedQuery,
+  runPreparedReview,
+} from './memory/outbound-policy';
 import { SecretStore, maskSecret, normalizeSecretInput } from './security/secret-store';
 import { computeDecisionPacketHash } from '../shared/schema';
-import { buildContinuationPrompt, normalizeFenceContinuation } from '../shared/markdown';
 import {
   DEFAULT_COUNCIL_MEMBERS,
   getModel,
@@ -36,7 +42,12 @@ import type {
   CompletionOutcome,
   ConsensusDepthMode,
   CouncilTurn,
+  CustomInstructions,
+  MemoryScope,
+  MemorySourceType,
+  MemoryVisibility,
   OmniEngine,
+  OmniQueryParams,
   OrchestratorSessionState,
   ProviderId,
   ProviderState,
@@ -129,6 +140,7 @@ const legacySessionsDir = path.join(workspaceRoot, '.orchestrator', 'sessions');
 const sessionManager = new SessionManager(path.join(userDataRoot, 'sessions'), legacySessionsDir);
 const artifactStore = new ArtifactStore(userDataRoot);
 const projectIndex = new ProjectIndexService();
+const memoryStore = new MemoryStore(userDataRoot);
 const stripeBilling = new StripeBillingService(userDataRoot);
 const secretStore = new SecretStore({ storageDir: userDataRoot, deferInit: true });
 const cloudSpendGuard = new CloudSpendGuard({
@@ -164,6 +176,7 @@ let appSettings: UniversalAppSettings = {
   monthlyCloudUsageMonth: currentUsageMonth(),
   onboardingCompleted: false,
   projectWorkspace: '',
+  memoryEnabled: true,
 };
 
 const settingsFile = path.join(userDataRoot, 'settings.json');
@@ -277,6 +290,8 @@ function getSafeRendererSettings(): UniversalAppSettings {
     monthlyCloudUsageMonth: appSettings.monthlyCloudUsageMonth || currentUsageMonth(),
     onboardingCompleted: Boolean(appSettings.onboardingCompleted),
     projectWorkspace: appSettings.projectWorkspace || '',
+    memoryEnabled: appSettings.memoryEnabled !== false,
+    customInstructions: memoryStore.getSnapshot().customInstructions,
     googleUser: appSettings.googleUser,
     billingStatus: stripeBilling.getStatus(),
     groqApiKeyConfigured: Boolean(keys.groqKey),
@@ -1034,7 +1049,6 @@ handleRendererRequest('council:query', async (_event, params: {
   const routingPolicy: RoutingPolicy = params.routingPolicy || appSettings.routingPolicy || 'free_cloud';
   const memberKeys = resolveCouncilModels(params.selectedModels);
   const keys = getEffectiveKeys();
-  const history = params.sessionId ? buildBoundedHistoryMessages(sessionManager.getSession(params.sessionId)) : [];
   const creditReservation = tryReserveProCredit(requestId, routingPolicy !== 'local_only');
 
   if (!creditReservation.allowed) {
@@ -1046,14 +1060,27 @@ handleRendererRequest('council:query', async (_event, params: {
     };
   }
 
-  const contextBundle = projectIndex.buildContextBundle({
-    query: params.prompt.trim(),
-    attachments: params.attachments,
-    includeProjectSearch: params.includeProjectSearch,
-  });
-  const effectivePrompt = contextBundle.promptPrefix
-    ? `${contextBundle.promptPrefix}\n\nUser request:\n${params.prompt.trim()}`
-    : params.prompt.trim();
+  const prepared = prepareOutboundRequest(
+    { sessionManager, projectIndex, memoryStore },
+    {
+      query: params.prompt.trim(),
+      sessionId: params.sessionId,
+      engine: 'council_pro',
+      routingPolicy,
+      attachments: params.attachments,
+      includeProjectSearch: params.includeProjectSearch,
+      memoryEnabledSetting: appSettings.memoryEnabled !== false,
+      ollamaBaseUrl: appSettings.ollamaBaseUrl,
+      ollamaModel: appSettings.ollamaModel,
+      customBaseUrl: appSettings.customBaseUrl,
+      customModelId: appSettings.customModelId,
+      memberKeys,
+    }
+  );
+  if (prepared.blockedCode) {
+    if (creditReservation.reserved) stripeBilling.releaseCredit(requestId);
+    return { ok: false, error: prepared.blockedError || 'Request blocked.', code: prepared.blockedCode };
+  }
 
   const legacyRequestedLead = resolveModelKey(params.leadModel || appSettings.defaultLeadModel);
   const legacyLeadForCouncil = legacyRequestedLead && !hasApiKeyForProvider(getModel(legacyRequestedLead).provider)
@@ -1063,8 +1090,10 @@ handleRendererRequest('council:query', async (_event, params: {
   broadcastLog(`\n[Council-MoA] Policy: ${routingPolicy} | Query: "${params.prompt.slice(0, 40)}..." (Depth: ${params.depthMode || 'fast'})\n`);
   try {
     const turn = await councilEngine.run({
-      prompt: effectivePrompt,
-      history,
+      prompt: prepared.effectiveUserPrompt,
+      history: prepared.historyMessages,
+      instructionSystemPrompt: prepared.instructionSystemPrompt || undefined,
+      containsLocalOnlyContext: prepared.containsLocalOnlyContext,
       depthMode: params.depthMode || appSettings.defaultDepthMode,
       leadModelKey: legacyLeadForCouncil,
       memberKeys,
@@ -1087,15 +1116,22 @@ handleRendererRequest('council:query', async (_event, params: {
       stripeBilling.settleCredit(requestId);
     }
 
+    const usedMemories = prepared.memorySelection.usedMemories;
+    const contextPreview = prepared.citations
+      .map((c) => `[${c.relativePath}:${c.startLine}-${c.endLine}]\n${c.snippet}`)
+      .join('\n\n---\n\n');
     if (params.sessionId) {
       sessionManager.appendTurn(params.sessionId, {
         ...turn,
+        projectPath: prepared.sessionProjectPath,
         userPrompt: params.prompt.trim(),
         engine: 'council_pro',
         routingPolicy,
-        citations: contextBundle.citations,
+        usedMemories: usedMemories.length > 0 ? usedMemories : undefined,
+        containsLocalOnlyContext: Boolean(prepared.containsLocalOnlyContext || turn.containsLocalOnlyContext),
+        citations: prepared.citations,
         attachments: params.attachments,
-        contextPreview: contextBundle.contextPreview || undefined,
+        contextPreview: contextPreview || undefined,
       });
     }
 
@@ -1107,22 +1143,7 @@ handleRendererRequest('council:query', async (_event, params: {
   }
 });
 
-handleRendererRequest('omni:query', async (_event, params: {
-  queryId?: string;
-  sessionId?: string;
-  engine: OmniEngine;
-  prompt: string;
-  routingPolicy?: RoutingPolicy;
-  responseLength?: ResponseLengthMode;
-  continueFromTurnId?: string;
-  attachments?: string[];
-  includeProjectSearch?: boolean;
-  temperature?: number;
-  maxTokens?: number;
-  depthMode?: ConsensusDepthMode;
-  leadModel?: ProviderId | string;
-  selectedModels?: Array<ProviderId | string>;
-}) => {
+handleRendererRequest('omni:query', async (_event, params: OmniQueryParams) => {
   if (!params?.continueFromTurnId && (typeof params?.prompt !== 'string' || !params.prompt.trim())) {
     return { ok: false, error: 'Empty prompt.' };
   }
@@ -1131,31 +1152,6 @@ handleRendererRequest('omni:query', async (_event, params: {
   if (typeof queryId !== 'string' || activeQueries.has(queryId)) {
     return { ok: false, error: 'Invalid or already active query ID.' };
   }
-  const existingSession = params.sessionId ? sessionManager.getSession(params.sessionId) : null;
-  let continuationOfTurnId: string | undefined;
-  let continuationPromptOverride: string | undefined;
-  let continuationOpenFenceLang: string | null = null;
-  let historySession = existingSession;
-  if (params.continueFromTurnId) {
-    const targetIdx = existingSession?.turns.findIndex((t) => t.id === params.continueFromTurnId) ?? -1;
-    if (!existingSession || targetIdx === -1) {
-      return {
-        ok: false,
-        queryId,
-        sessionId: params.sessionId,
-        error: 'Target truncated response could not be found in this session.',
-      };
-    }
-    const targetTurn = existingSession.turns[targetIdx];
-    continuationOfTurnId = targetTurn.id;
-    const builtContinuation = buildContinuationPrompt(targetTurn.userPrompt, targetTurn.masterAnswer);
-    continuationPromptOverride = builtContinuation.prompt;
-    continuationOpenFenceLang = builtContinuation.openFenceLang;
-    historySession = {
-      ...existingSession,
-      turns: existingSession.turns.slice(0, targetIdx),
-    };
-  }
 
   const prompt = (typeof params.prompt === 'string' && params.prompt.trim())
     ? params.prompt.trim()
@@ -1163,7 +1159,6 @@ handleRendererRequest('omni:query', async (_event, params: {
   const routingPolicy: RoutingPolicy = params.routingPolicy || appSettings.routingPolicy || 'free_cloud';
   const isCouncil = params.engine === 'council_pro';
   const requiresPro = (isCouncil && routingPolicy !== 'local_only') || isPaidEngine(params.engine);
-  const depthMode = params.depthMode || appSettings.defaultDepthMode;
   const leadModel = params.leadModel || appSettings.defaultLeadModel;
 
   if (isCustomEngine(params.engine)) {
@@ -1189,8 +1184,11 @@ handleRendererRequest('omni:query', async (_event, params: {
   }
 
   const councilMembers = isCouncil ? resolveCouncilModels(params.selectedModels) : [];
-  const keys = getEffectiveKeys();
-  const history = params.sessionId ? buildBoundedHistoryMessages(historySession) : [];
+  const requestedLead = resolveModelKey(leadModel);
+  const leadModelForCouncil = requestedLead && !hasApiKeyForProvider(getModel(requestedLead).provider)
+    ? councilMembers[0]
+    : leadModel;
+
   const creditReservation = tryReserveProCredit(queryId, requiresPro);
   if (!creditReservation.allowed) {
     broadcastLog(`\n[OmniFree Gate] ${isCouncil ? 'Council' : 'Paid model'} blocked: Council Pro required.\n`);
@@ -1221,349 +1219,61 @@ handleRendererRequest('omni:query', async (_event, params: {
     }
   };
 
-  const contextBundle = projectIndex.buildContextBundle({
-    query: continuationPromptOverride || prompt,
-    attachments: params.attachments,
-    includeProjectSearch: params.includeProjectSearch,
-  });
-  if (contextBundle.excludedPaths.length > 0) {
-    broadcastLog(`[Workspace Privacy] Excluded ${contextBundle.excludedPaths.length} unauthorized or sensitive path(s): ${contextBundle.excludedPaths.join(', ')}\n`);
-  }
-  if (contextBundle.citations.length > 0) {
-    emit({ phase: 'citations', citations: contextBundle.citations, ok: true });
-  }
-  const basePromptText = continuationPromptOverride || prompt;
-  const effectivePrompt = contextBundle.promptPrefix
-    ? `${contextBundle.promptPrefix}\n\nUser request:\n${basePromptText}`
-    : basePromptText;
-
-  const requestedLead = resolveModelKey(leadModel);
-  const leadModelForCouncil = requestedLead && !hasApiKeyForProvider(getModel(requestedLead).provider)
-    ? councilMembers[0]
-    : leadModel;
-
   broadcastLog(`\n[OmniFree Router] Policy: ${routingPolicy} | Engine: ${params.engine} | Prompt: "${prompt.slice(0, 60)}..."\n`);
 
-  let streamedSoFar = '';
   try {
-    let response = '';
-    let quorum = '1/1';
-    let consensusScore = 0;
-    let latencyMs = 0;
-    let degraded = false;
-    let resolvedModelLabel: string = params.engine;
-    let resolvedProvider: RuntimeProvider = isOllamaEngine(params.engine) ? 'ollama' : isCustomEngine(params.engine) ? 'custom' : 'groq';
-    let usage: CouncilTurn['usage'];
-    let estimatedCostUsd = 0;
-    let contributions: CouncilTurn['contributions'] = [];
-    let finishReason: string | undefined;
-    let completionOutcome: CompletionOutcome = 'completed';
-    let effectiveMaxTokens: number | undefined;
-
-    if (isCouncil) {
-      const turn = await councilEngine.run({
-        prompt: effectivePrompt,
-        history,
-        depthMode,
-        responseLength: params.responseLength,
-        leadModelKey: leadModelForCouncil,
+    const res = await runPreparedQuery(
+      {
+        sessionManager,
+        projectIndex,
+        memoryStore,
+        fastApiManager,
+        councilEngine,
+        settings: {
+          routingPolicy: appSettings.routingPolicy || 'free_cloud',
+          ollamaBaseUrl: appSettings.ollamaBaseUrl || 'http://127.0.0.1:11434',
+          ollamaModel: appSettings.ollamaModel || '',
+          customBaseUrl: appSettings.customBaseUrl,
+          customModelId: appSettings.customModelId,
+          customIsPaid: Boolean(appSettings.customIsPaid),
+          defaultDepthMode: appSettings.defaultDepthMode,
+          defaultLeadModel: appSettings.defaultLeadModel,
+          memoryEnabled: appSettings.memoryEnabled !== false,
+        },
+        keys: getEffectiveKeys(),
         memberKeys: councilMembers,
-        sessionId: params.sessionId,
-        routingPolicy,
-        ollamaBaseUrl: appSettings.ollamaBaseUrl,
-        ollamaModel: appSettings.ollamaModel,
-        keys,
+        leadModelForCouncil: String(leadModelForCouncil),
         signal: controller.signal,
-        onEvent: (event) => {
-          if (event.phase === 'delta' && event.text) streamedSoFar += event.text;
+        onEmit: (event) => {
           emit(event);
-          if (event.phase !== 'delta') {
+          if (event?.phase && event.phase !== 'delta' && event.phase !== 'citations' && event.phase !== 'done' && event.phase !== 'error') {
             broadcastLog(`[Council] ${event.phase}${event.memberName ? `: ${event.memberName}` : ''}\n`);
           }
         },
-      });
+        onLog: broadcastLog,
+      },
+      { ...params, queryId }
+    );
 
-      if (turn.status === 'cancelled' || controller.signal.aborted) {
-        broadcastLog(`[OmniFree Router] Council query cancelled by user.\n`);
-        const partial = (turn.masterAnswer || streamedSoFar).trimEnd();
-        if (params.sessionId) {
-          sessionManager.appendTurn(params.sessionId, {
-            ...turn,
-            id: `turn-${queryId}`,
-            runId: queryId,
-            sessionId: params.sessionId,
-            userPrompt: prompt,
-            engine: 'council_pro',
-            routingPolicy,
-            responseLength: params.responseLength,
-            continuationOfTurnId,
-            masterAnswer: partial,
-            completionOutcome: 'stopped',
-            status: 'stopped',
-          });
-        }
-        return {
-          ok: false,
-          cancelled: true,
-          response: partial || undefined,
-          completionOutcome: 'stopped' as CompletionOutcome,
-          continuationOfTurnId,
-          error: turn.error || 'Query stopped by user.',
-          code: 'ABORTED',
-          queryId,
-          sessionId: params.sessionId,
-        };
-      }
-
-      if (turn.status === 'error') {
-        return { ok: false, error: turn.error || 'All council members failed.', completionOutcome: 'error' as CompletionOutcome, queryId, sessionId: params.sessionId };
-      }
-
-      response = turn.masterAnswer;
-      quorum = turn.quorum;
-      consensusScore = turn.consensusScore;
-      contributions = turn.contributions;
-      latencyMs = turn.latencyMs || 0;
-      usage = turn.usage;
-      resolvedModelLabel = turn.resolvedModelLabel || 'Council Synthesis';
-      resolvedProvider = turn.resolvedProvider || (routingPolicy === 'local_only' ? 'ollama' : 'groq');
-      degraded = turn.quorum.includes('degraded');
-      finishReason = turn.finishReason;
-      completionOutcome = turn.completionOutcome || 'completed';
-
+    if (res.ok) {
       if (creditReservation.reserved) {
         stripeBilling.settleCredit(queryId);
       }
-
-      if (params.sessionId) {
-        sessionManager.appendTurn(params.sessionId, {
-          ...turn,
-          id: `turn-${queryId}`,
-          runId: queryId,
-          sessionId: params.sessionId,
-          userPrompt: prompt,
-          engine: 'council_pro',
-          routingPolicy,
-          responseLength: params.responseLength,
-          continuationOfTurnId,
-          resolvedModelLabel,
-          resolvedProvider,
-          finishReason,
-          completionOutcome,
-          citations: contextBundle.citations,
-          attachments: params.attachments,
-          contextPreview: contextBundle.contextPreview || undefined,
-        });
-      }
-    } else {
-      const result = await fastApiManager.queryModel({
-        modelKey: params.engine,
-        messages: [...history, { role: 'user', content: effectivePrompt }],
-        temperature: params.temperature,
-        maxTokens: params.maxTokens,
-        responseLength: params.responseLength,
-        routingPolicy,
-        groqKey: keys.groqKey,
-        openrouterKey: keys.openrouterKey,
-        ollamaBaseUrl: appSettings.ollamaBaseUrl,
-        ollamaModel: appSettings.ollamaModel,
-        customBaseUrl: appSettings.customBaseUrl,
-        customApiKey: keys.customKey,
-        customModelId: appSettings.customModelId,
-        customIsPaid: Boolean(appSettings.customIsPaid),
-        signal: controller.signal,
-        onDelta: (delta) => {
-          streamedSoFar += delta;
-          emit({ phase: 'delta', text: delta });
-        },
-      });
-
-      if (controller.signal.aborted || result.code === 'ABORTED') {
-        broadcastLog(`[OmniFree Router] Query cancelled by user.\n`);
-        const partial = (result.content || streamedSoFar).trimEnd();
-        if (params.sessionId) {
-          sessionManager.appendTurn(params.sessionId, {
-            id: `turn-${queryId}`,
-            runId: queryId,
-            sessionId: params.sessionId,
-            engine: params.engine,
-            routingPolicy,
-            responseLength: params.responseLength,
-            effectiveMaxTokens: result.effectiveMaxTokens,
-            continuationOfTurnId,
-            resolvedModelLabel: result.name,
-            resolvedProvider: result.provider,
-            timestamp: new Date().toISOString(),
-            userPrompt: prompt,
-            depthMode,
-            leadModel: 'chatgpt',
-            masterAnswer: partial,
-            consensusScore: 0,
-            quorum: '0/1',
-            contributions: [],
-            usage: result.usage,
-            finishReason: result.finishReason,
-            completionOutcome: 'stopped',
-            latencyMs: result.latencyMs,
-            status: 'stopped',
-          });
-        }
-        return {
-          ok: false,
-          cancelled: true,
-          response: partial || undefined,
-          completionOutcome: 'stopped' as CompletionOutcome,
-          finishReason: result.finishReason,
-          effectiveMaxTokens: result.effectiveMaxTokens,
-          continuationOfTurnId,
-          error: 'Query stopped by user.',
-          code: 'ABORTED',
-          queryId,
-          sessionId: params.sessionId,
-        };
-      }
-
-      if (!result.ok) {
-        broadcastLog(`[OmniFree Router] Error: ${result.error}\n`);
-        const partial = (result.content || streamedSoFar).trimEnd();
-        const outcome: CompletionOutcome =
-          result.completionOutcome ||
-          (result.code === 'TIMEOUT' ? 'timeout' : partial ? 'interrupted' : 'error');
-        if (params.sessionId && (partial.length > 0 || outcome === 'timeout' || outcome === 'interrupted')) {
-          sessionManager.appendTurn(params.sessionId, {
-            id: `turn-${queryId}`,
-            runId: queryId,
-            sessionId: params.sessionId,
-            engine: params.engine,
-            routingPolicy,
-            responseLength: params.responseLength,
-            effectiveMaxTokens: result.effectiveMaxTokens,
-            continuationOfTurnId,
-            resolvedModelLabel: result.name,
-            resolvedProvider: result.provider,
-            timestamp: new Date().toISOString(),
-            userPrompt: prompt,
-            depthMode,
-            leadModel: 'chatgpt',
-            masterAnswer: partial,
-            consensusScore: 0,
-            quorum: '0/1',
-            contributions: [],
-            usage: result.usage,
-            estimatedCostUsd: result.estimatedCostUsd || undefined,
-            finishReason: result.finishReason,
-            completionOutcome: outcome,
-            latencyMs: result.latencyMs,
-            status: 'error',
-            error: result.error,
-          });
-        }
-        return {
-          ok: false,
-          response: partial || undefined,
-          error: result.error,
-          code: result.code,
-          completionOutcome: outcome,
-          finishReason: result.finishReason,
-          effectiveMaxTokens: result.effectiveMaxTokens,
-          continuationOfTurnId,
-          queryId,
-          sessionId: params.sessionId,
-        };
-      }
-
-      response = normalizeFenceContinuation(result.content, continuationOpenFenceLang);
-      latencyMs = result.latencyMs;
-      usage = result.usage;
-      resolvedModelLabel = result.name;
-      resolvedProvider = result.provider;
-      degraded = Boolean(result.usedFallback);
-      quorum = '1/1';
-      consensusScore = degraded ? 80 : 100;
-      estimatedCostUsd = result.estimatedCostUsd || 0;
-      finishReason = result.finishReason;
-      completionOutcome = result.completionOutcome || 'completed';
-      effectiveMaxTokens = result.effectiveMaxTokens;
-      contributions = [{
-        providerId: 'chatgpt',
-        name: result.name,
-        response,
-        finishReason,
-        completionOutcome,
-        latencyMs,
-      }];
-
-      if (creditReservation.reserved) {
-        stripeBilling.settleCredit(queryId);
-      }
-
-      if (params.sessionId) {
-        sessionManager.appendTurn(params.sessionId, {
-          id: `turn-${queryId}`,
-          runId: queryId,
-          sessionId: params.sessionId,
-          engine: params.engine,
-          routingPolicy,
-          responseLength: params.responseLength,
-          effectiveMaxTokens,
-          continuationOfTurnId,
-          resolvedModelLabel,
-          resolvedProvider,
-          timestamp: new Date().toISOString(),
-          userPrompt: prompt,
-          depthMode,
-          leadModel: 'chatgpt',
-          masterAnswer: response,
-          consensusScore,
-          quorum,
-          contributions,
-          citations: contextBundle.citations,
-          attachments: params.attachments,
-          contextPreview: contextBundle.contextPreview || undefined,
-          usage,
-          estimatedCostUsd: estimatedCostUsd || undefined,
-          finishReason,
-          completionOutcome,
-          latencyMs,
-          status: 'completed',
-        });
-      }
+      broadcastLog(`[OmniFree Router] ${res.resolvedModelLabel || params.engine} responded in ${res.latencyMs || 0} ms (${res.completionOutcome || 'completed'}${res.finishReason ? `/${res.finishReason}` : ''}).\n`);
+    } else if (!res.cancelled && !controller.signal.aborted) {
+      const msg = res.error || 'Query failed.';
+      broadcastLog(`[OmniFree Router] Error: ${msg}\n`);
+      emit({ phase: 'error', ok: false, text: msg, completionOutcome: res.completionOutcome || 'error' });
     }
 
-    broadcastLog(`[OmniFree Router] ${resolvedModelLabel} responded in ${latencyMs} ms (${completionOutcome}${finishReason ? `/${finishReason}` : ''}).\n`);
-    emit({ phase: 'done', ok: true, text: response, finishReason, completionOutcome });
-
-    return {
-      ok: true,
-      response,
-      queryId,
-      sessionId: params.sessionId,
-      resolvedModelLabel,
-      resolvedProvider,
-      routingPolicy,
-      responseLength: params.responseLength,
-      effectiveMaxTokens,
-      finishReason,
-      completionOutcome,
-      continuationOfTurnId,
-      latencyMs,
-      quorum,
-      consensusScore,
-      contributions,
-      citations: contextBundle.citations,
-      contextPreview: contextBundle.contextPreview || undefined,
-      usage,
-      estimatedCostUsd: estimatedCostUsd || undefined,
-      degraded,
-    };
+    return res;
   } catch (err: any) {
     if (controller.signal.aborted) {
       return {
         ok: false,
         cancelled: true,
-        response: streamedSoFar || undefined,
         completionOutcome: 'stopped' as CompletionOutcome,
-        continuationOfTurnId,
+        continuationOfTurnId: params.continueFromTurnId,
         error: 'Query stopped by user.',
         code: 'ABORTED',
         queryId,
@@ -1575,10 +1285,9 @@ handleRendererRequest('omni:query', async (_event, params: {
     emit({ phase: 'error', ok: false, text: message, completionOutcome: 'error' });
     return {
       ok: false,
-      response: streamedSoFar || undefined,
       error: message,
       completionOutcome: 'error' as CompletionOutcome,
-      continuationOfTurnId,
+      continuationOfTurnId: params.continueFromTurnId,
       queryId,
       sessionId: params.sessionId,
     };
@@ -1614,8 +1323,13 @@ handleRendererRequest('session:get', async (_event, id: string) => {
   return sessionManager.getSession(id);
 });
 
-handleRendererRequest('session:create', async (_event, title?: string) => {
-  return sessionManager.createSession(title);
+handleRendererRequest('session:create', async (_event, title?: string, projectPath?: string) => {
+  const effectiveProject = projectPath !== undefined ? projectPath : (projectIndex.getSummary()?.rootPath || undefined);
+  return sessionManager.createSession(title, effectiveProject);
+});
+
+handleRendererRequest('session:link-project', async (_event, params: { id: string; projectPath: string | null }) => {
+  return sessionManager.linkSessionProject(params?.id || '', params?.projectPath ?? null);
 });
 
 handleRendererRequest('session:delete', async (_event, id: string) => {
@@ -1624,6 +1338,51 @@ handleRendererRequest('session:delete', async (_event, id: string) => {
 
 handleRendererRequest('session:rename', async (_event, params: { id: string; newTitle: string }) => {
   return sessionManager.renameSession(params.id, params.newTitle);
+});
+
+handleRendererRequest('memory:list', async () => {
+  return memoryStore.getSnapshot();
+});
+
+handleRendererRequest('memory:save', async (_event, input: {
+  id?: string;
+  title: string;
+  content: string;
+  scope: MemoryScope;
+  projectPath?: string;
+  visibility?: MemoryVisibility;
+  enabled?: boolean;
+  pinned?: boolean;
+  tags?: string[];
+  sourceType?: MemorySourceType;
+  sourceSessionId?: string;
+  sourceTurnId?: string;
+  sourcePath?: string;
+  sourceStartLine?: number;
+  sourceEndLine?: number;
+}) => {
+  return memoryStore.saveMemory(input, projectIndex);
+});
+
+handleRendererRequest('memory:toggle', async (_event, params: {
+  id: string;
+  enabled?: boolean;
+  pinned?: boolean;
+  visibility?: MemoryVisibility;
+}) => {
+  return memoryStore.toggleMemory(params);
+});
+
+handleRendererRequest('memory:delete', async (_event, id: string) => {
+  return memoryStore.deleteMemory(id || '');
+});
+
+handleRendererRequest('memory:save-instructions', async (_event, instructions: CustomInstructions) => {
+  return memoryStore.saveCustomInstructions(instructions);
+});
+
+handleRendererRequest('memory:relink-project', async (_event, params: { oldProjectPath: string; newProjectPath: string }) => {
+  return memoryStore.relinkProject(params?.oldProjectPath || '', params?.newProjectPath || '');
 });
 
 handleRendererRequest('settings:get', async () => {
@@ -1646,6 +1405,9 @@ handleRendererRequest('settings:set', async (_event, updates: Partial<UniversalA
   if ('customApiKey' in updates && updates.customApiKey !== undefined) {
     secretStore.setSecret('customApiKey', updates.customApiKey);
   }
+  if (updates.customInstructions) {
+    memoryStore.saveCustomInstructions(updates.customInstructions);
+  }
 
   const {
     groqApiKey: _g,
@@ -1658,6 +1420,7 @@ handleRendererRequest('settings:set', async (_event, updates: Partial<UniversalA
     openrouterApiKeyMask: _om,
     customApiKeyMask: _cm,
     secretStorageStatus: _ss,
+    customInstructions: _ci,
     ...nonSecretUpdates
   } = updates;
 
@@ -1780,12 +1543,44 @@ handleRendererRequest('workspace:search', async (_event, params: { query: string
   return projectIndex.search(params?.query || '', params?.limit ?? 6);
 });
 
-handleRendererRequest('workspace:preview-context', async (_event, params: { query: string; attachments?: string[]; includeProjectSearch?: boolean }) => {
-  return projectIndex.previewContext({
-    query: params?.query || '',
-    attachments: params?.attachments,
-    includeProjectSearch: params?.includeProjectSearch,
-  });
+handleRendererRequest('workspace:preview-context', async (_event, params: {
+  query: string;
+  sessionId?: string;
+  engine?: OmniEngine;
+  routingPolicy?: RoutingPolicy;
+  responseLength?: ResponseLengthMode;
+  disableMemory?: boolean;
+  continueFromTurnId?: string;
+  attachments?: string[];
+  includeProjectSearch?: boolean;
+}) => {
+  const effectiveEngine: OmniEngine = params?.engine || 'gpt-oss-120b';
+  const effectivePolicy: RoutingPolicy = params?.routingPolicy || appSettings.routingPolicy || 'free_cloud';
+  const prepared = prepareOutboundRequest(
+    { sessionManager, projectIndex, memoryStore },
+    {
+      query: params?.query || '',
+      sessionId: params?.sessionId,
+      engine: effectiveEngine,
+      routingPolicy: effectivePolicy,
+      responseLength: params?.responseLength,
+      disableMemory: params?.disableMemory,
+      memoryEnabledSetting: appSettings.memoryEnabled !== false,
+      continueFromTurnId: params?.continueFromTurnId,
+      attachments: params?.attachments,
+      includeProjectSearch: params?.includeProjectSearch,
+      ollamaBaseUrl: appSettings.ollamaBaseUrl,
+      ollamaModel: appSettings.ollamaModel,
+      customBaseUrl: appSettings.customBaseUrl,
+      customModelId: appSettings.customModelId,
+      memberKeys: effectiveEngine === 'council_pro' ? resolveCouncilModels() : undefined,
+    }
+  );
+  return buildPreviewResult(
+    prepared,
+    Boolean(appSettings.memoryEnabled !== false && !params?.disableMemory),
+    projectIndex.getSummary()?.indexedFiles
+  );
 });
 
 handleRendererRequest('workspace:read-snippet', async (_event, params: { relativePath: string; startLine?: number; endLine?: number }) => {
@@ -1836,19 +1631,13 @@ handleRendererRequest('council:review-answer', async (_event, params: {
   turnId: string;
   routingPolicy?: RoutingPolicy;
   reviewerModel?: string;
+  previewFingerprint?: string;
 }) => {
-  const session = sessionManager.getSession(params?.sessionId || '');
-  const targetTurn = session?.turns.find((t) => t.id === params?.turnId);
-  if (!session || !targetTurn || !targetTurn.masterAnswer) {
-    return { ok: false, error: 'Target turn not found or has no answer to review.' };
-  }
-
   const queryId = params.queryId || `review-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   if (activeQueries.has(queryId)) {
     return { ok: false, error: 'Review query already active.' };
   }
 
-  const routingPolicy: RoutingPolicy = params.routingPolicy || targetTurn.routingPolicy || appSettings.routingPolicy || 'free_cloud';
   const controller = new AbortController();
   activeQueries.set(queryId, controller);
 
@@ -1859,59 +1648,31 @@ handleRendererRequest('council:review-answer', async (_event, params: {
   };
 
   try {
-    const reviewTurn = await councilEngine.reviewAnswer({
-      userPrompt: targetTurn.userPrompt,
-      candidateAnswer: targetTurn.masterAnswer,
-      contextPreview: targetTurn.contextPreview,
-      routingPolicy,
-      reviewerModel: params.reviewerModel,
-      ollamaBaseUrl: appSettings.ollamaBaseUrl,
-      ollamaModel: appSettings.ollamaModel,
-      keys: getEffectiveKeys(),
-      signal: controller.signal,
-      onEvent: emit,
-    });
-
-    if (reviewTurn.status === 'cancelled' || controller.signal.aborted) {
-      return { ok: false, cancelled: true, error: 'Review stopped by user.', queryId, sessionId: params.sessionId };
-    }
-    if (reviewTurn.status === 'error') {
-      return { ok: false, error: reviewTurn.error || 'Answer review failed.', queryId, sessionId: params.sessionId };
-    }
-
-    const storedTurn: CouncilTurn = {
-      ...reviewTurn,
-      id: `turn-${queryId}`,
-      runId: queryId,
-      sessionId: params.sessionId,
-      engine: 'council_pro',
-      reviewOfTurnId: targetTurn.id,
-      citations: targetTurn.citations,
-      attachments: targetTurn.attachments,
-      contextPreview: targetTurn.contextPreview,
-      userPrompt: `Review: ${targetTurn.userPrompt}`,
-    };
-    sessionManager.appendTurn(params.sessionId, storedTurn);
-
-    return {
-      ok: true,
-      response: storedTurn.masterAnswer,
-      queryId,
-      sessionId: params.sessionId,
-      resolvedModelLabel: storedTurn.resolvedModelLabel,
-      resolvedProvider: storedTurn.resolvedProvider,
-      routingPolicy,
-      finishReason: storedTurn.finishReason,
-      completionOutcome: storedTurn.completionOutcome,
-      latencyMs: storedTurn.latencyMs,
-      quorum: storedTurn.quorum,
-      consensusScore: storedTurn.consensusScore,
-      contributions: storedTurn.contributions,
-      citations: storedTurn.citations,
-      reviewerDiff: storedTurn.reviewerDiff,
-      uncertainties: storedTurn.uncertainties,
-      usage: storedTurn.usage,
-    };
+    return await runPreparedReview(
+      {
+        sessionManager,
+        projectIndex,
+        memoryStore,
+        fastApiManager,
+        councilEngine,
+        settings: {
+          routingPolicy: appSettings.routingPolicy || 'free_cloud',
+          ollamaBaseUrl: appSettings.ollamaBaseUrl || 'http://127.0.0.1:11434',
+          ollamaModel: appSettings.ollamaModel || '',
+          customBaseUrl: appSettings.customBaseUrl,
+          customModelId: appSettings.customModelId,
+          customIsPaid: Boolean(appSettings.customIsPaid),
+          defaultDepthMode: appSettings.defaultDepthMode,
+          defaultLeadModel: appSettings.defaultLeadModel,
+          memoryEnabled: appSettings.memoryEnabled !== false,
+        },
+        keys: getEffectiveKeys(),
+        signal: controller.signal,
+        onEmit: emit,
+        onLog: broadcastLog,
+      },
+      { ...params, queryId }
+    );
   } finally {
     activeQueries.delete(queryId);
   }

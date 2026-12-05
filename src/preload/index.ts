@@ -64,9 +64,18 @@ const api: IElectronAPI = {
   omniRunQuery: (params) => ipcRenderer.invoke('omni:query', params),
   sessionList: () => ipcRenderer.invoke('session:list'),
   sessionGet: (id: string) => ipcRenderer.invoke('session:get', id),
-  sessionCreate: (title?: string) => ipcRenderer.invoke('session:create', title),
+  sessionCreate: (title?: string, projectPath?: string) => ipcRenderer.invoke('session:create', title, projectPath),
   sessionDelete: (id: string) => ipcRenderer.invoke('session:delete', id),
   sessionRename: (id: string, newTitle: string) => ipcRenderer.invoke('session:rename', { id, newTitle }),
+  sessionLinkProject: (id: string, projectPath: string | null) =>
+    ipcRenderer.invoke('session:link-project', { id, projectPath }),
+  memoryList: () => ipcRenderer.invoke('memory:list'),
+  memorySave: (input) => ipcRenderer.invoke('memory:save', input),
+  memoryToggle: (params) => ipcRenderer.invoke('memory:toggle', params),
+  memoryDelete: (id: string) => ipcRenderer.invoke('memory:delete', id),
+  memorySaveInstructions: (instructions) => ipcRenderer.invoke('memory:save-instructions', instructions),
+  memoryRelinkProject: (oldProjectPath: string, newProjectPath: string) =>
+    ipcRenderer.invoke('memory:relink-project', { oldProjectPath, newProjectPath }),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (settings) => ipcRenderer.invoke('settings:set', settings),
   settingsTestProvider: (provider, apiKey?: string, baseUrl?: string, modelId?: string) =>

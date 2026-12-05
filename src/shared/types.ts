@@ -373,6 +373,67 @@ export type CompletionOutcome =
 
 export type ResponseLengthMode = 'standard' | 'long';
 
+export type MemoryScope = 'global' | 'project';
+export type MemoryVisibility = 'local_only' | 'all_routes';
+export type MemorySourceType = 'manual' | 'turn' | 'citation' | 'artifact';
+
+export interface SavedMemoryItem {
+  id: string;
+  title: string;
+  content: string;
+  scope: MemoryScope;
+  projectPath?: string;
+  visibility: MemoryVisibility;
+  enabled: boolean;
+  pinned?: boolean;
+  tags?: string[];
+  sourceType: MemorySourceType;
+  sourceSessionId?: string;
+  sourceTurnId?: string;
+  sourcePath?: string;
+  sourceStartLine?: number;
+  sourceEndLine?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomInstructions {
+  enabled: boolean;
+  aboutUser: string;
+  responseStyle: string;
+  visibility: MemoryVisibility;
+}
+
+export interface MemoryMatchPreview {
+  id: string;
+  title: string;
+  scope: MemoryScope;
+  visibility: MemoryVisibility;
+  pinned?: boolean;
+}
+
+export interface MemoryStateSnapshot {
+  schemaVersion: number;
+  customInstructions: CustomInstructions;
+  memories: SavedMemoryItem[];
+}
+
+export interface WorkspaceContextPreviewResult extends WorkspaceSearchResult {
+  excludedPaths?: string[];
+  usedMemories?: MemoryMatchPreview[];
+  customInstructionsActive?: boolean;
+  customInstructionsVisibility?: MemoryVisibility;
+  memoryEnabled?: boolean;
+  destinationSummary?: string;
+  isExternalDestination?: boolean;
+  fallbackDestinations?: string[];
+  historyTurnsIncluded?: number;
+  containsLocalOnlyContext?: boolean;
+  sessionProjectPath?: string;
+  projectMismatch?: boolean;
+  previewFingerprint?: string;
+}
+
 export interface CouncilTurn {
   id: string;
   runId?: string;
@@ -407,6 +468,9 @@ export interface CouncilTurn {
   effectiveMaxTokens?: number;
   finishReason?: string;
   completionOutcome?: CompletionOutcome;
+  projectPath?: string;
+  usedMemories?: MemoryMatchPreview[];
+  containsLocalOnlyContext?: boolean;
   status: 'generating' | 'critiquing' | 'synthesizing' | 'completed' | 'stopped' | 'cancelled' | 'error';
   error?: string;
 }
@@ -414,6 +478,7 @@ export interface CouncilTurn {
 export interface UniversalChatSession {
   id: string;
   title: string;
+  projectPath?: string;
   createdAt: string;
   updatedAt: string;
   turns: CouncilTurn[];
@@ -453,6 +518,8 @@ export interface UniversalAppSettings {
   monthlyCloudUsageMonth?: string;
   onboardingCompleted?: boolean;
   projectWorkspace?: string;
+  memoryEnabled?: boolean;
+  customInstructions?: CustomInstructions;
   groqApiKey?: string;
   openrouterApiKey?: string;
   customApiKey?: string;
@@ -497,6 +564,9 @@ export interface OmniQueryParams {
   routingPolicy?: RoutingPolicy;
   responseLength?: ResponseLengthMode;
   continueFromTurnId?: string;
+  disableMemory?: boolean;
+  previewFingerprint?: string;
+  allowUnreviewedFallback?: boolean;
   attachments?: string[];
   includeProjectSearch?: boolean;
   workspacePath?: string;
@@ -553,6 +623,9 @@ export interface OmniQueryResult {
     totalTokens: number;
   };
   estimatedCostUsd?: number;
+  usedMemories?: MemoryMatchPreview[];
+  containsLocalOnlyContext?: boolean;
+  previewStale?: boolean;
   degraded?: boolean;
 }
 
@@ -609,11 +682,39 @@ export interface IElectronAPI {
     leadModel?: ProviderId | string;
     selectedModels?: Array<ProviderId | string>;
   }) => Promise<{ ok: boolean; turn?: CouncilTurn; error?: string }>;
-  sessionList?: () => Promise<Array<{ id: string; title: string; createdAt: string; updatedAt: string; turnCount: number }>>;
+  sessionList?: () => Promise<Array<{ id: string; title: string; projectPath?: string; createdAt: string; updatedAt: string; turnCount: number }>>;
   sessionGet?: (id: string) => Promise<UniversalChatSession | null>;
-  sessionCreate?: (title?: string) => Promise<UniversalChatSession>;
+  sessionCreate?: (title?: string, projectPath?: string) => Promise<UniversalChatSession>;
   sessionDelete?: (id: string) => Promise<boolean>;
   sessionRename?: (id: string, newTitle: string) => Promise<boolean>;
+  sessionLinkProject?: (id: string, projectPath: string | null) => Promise<UniversalChatSession | null>;
+  memoryList?: () => Promise<MemoryStateSnapshot>;
+  memorySave?: (input: {
+    id?: string;
+    title: string;
+    content: string;
+    scope: MemoryScope;
+    projectPath?: string;
+    visibility?: MemoryVisibility;
+    enabled?: boolean;
+    pinned?: boolean;
+    tags?: string[];
+    sourceType?: MemorySourceType;
+    sourceSessionId?: string;
+    sourceTurnId?: string;
+    sourcePath?: string;
+    sourceStartLine?: number;
+    sourceEndLine?: number;
+  }) => Promise<{ ok: boolean; item?: SavedMemoryItem; error?: string }>;
+  memoryToggle?: (params: {
+    id: string;
+    enabled?: boolean;
+    pinned?: boolean;
+    visibility?: MemoryVisibility;
+  }) => Promise<{ ok: boolean; item?: SavedMemoryItem; error?: string }>;
+  memoryDelete?: (id: string) => Promise<{ ok: boolean }>;
+  memorySaveInstructions?: (instructions: CustomInstructions) => Promise<CustomInstructions>;
+  memoryRelinkProject?: (oldProjectPath: string, newProjectPath: string) => Promise<{ ok: boolean; updatedCount: number }>;
   settingsGet?: () => Promise<UniversalAppSettings>;
   settingsSet?: (settings: Partial<UniversalAppSettings>) => Promise<UniversalAppSettings>;
   settingsTestProvider?: (provider: RuntimeProvider, apiKey?: string, baseUrl?: string, modelId?: string) => Promise<ProviderTestResult>;
@@ -628,9 +729,15 @@ export interface IElectronAPI {
   workspaceSearch?: (query: string, limit?: number) => Promise<WorkspaceSearchResult>;
   workspacePreviewContext?: (params: {
     query: string;
+    sessionId?: string;
+    engine?: OmniEngine;
+    routingPolicy?: RoutingPolicy;
+    responseLength?: ResponseLengthMode;
+    disableMemory?: boolean;
+    continueFromTurnId?: string;
     attachments?: string[];
     includeProjectSearch?: boolean;
-  }) => Promise<WorkspaceSearchResult & { excludedPaths?: string[] }>;
+  }) => Promise<WorkspaceContextPreviewResult>;
   workspaceReadFileSnippet?: (
     relativePath: string,
     startLine?: number,
@@ -668,6 +775,7 @@ export interface IElectronAPI {
     turnId: string;
     routingPolicy?: RoutingPolicy;
     reviewerModel?: string;
+    previewFingerprint?: string;
   }) => Promise<OmniQueryResult>;
   billingGetStatus?: () => Promise<BillingStatus>;
   billingCreateCheckoutSession?: (plan?: 'monthly' | 'credits') => Promise<{ ok: boolean; url?: string; error?: string }>;

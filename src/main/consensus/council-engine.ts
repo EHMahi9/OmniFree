@@ -23,6 +23,8 @@ import type { ChatMessage } from '../providers/http-client';
 export interface CouncilEngineOptions {
   prompt: string;
   history?: ChatMessage[];
+  instructionSystemPrompt?: string;
+  containsLocalOnlyContext?: boolean;
   depthMode: ConsensusDepthMode;
   responseLength?: ResponseLengthMode;
   leadModelKey?: string | null;
@@ -33,6 +35,7 @@ export interface CouncilEngineOptions {
   ollamaModel?: string;
   keys?: { groqKey?: string; openrouterKey?: string };
   signal?: AbortSignal;
+  onBeforeFallback?: (candidate: { key: string; modelId: string; provider: string; name: string }) => string | null;
   onEvent?: (event: CouncilEvent) => void;
 }
 
@@ -40,12 +43,15 @@ export interface AnswerReviewOptions {
   userPrompt: string;
   candidateAnswer: string;
   contextPreview?: string;
+  instructionSystemPrompt?: string;
+  containsLocalOnlyContext?: boolean;
   routingPolicy?: RoutingPolicy;
   reviewerModel?: string;
   ollamaBaseUrl?: string;
   ollamaModel?: string;
   keys?: { groqKey?: string; openrouterKey?: string };
   signal?: AbortSignal;
+  onBeforeFallback?: (candidate: { key: string; modelId: string; provider: string; name: string }) => string | null;
   onEvent?: (event: CouncilEvent) => void;
 }
 
@@ -61,30 +67,59 @@ export interface AnswerReviewResult extends CouncilTurn {
 }
 
 /**
- * Builds a bounded chronological chat history from recent completed session turns
- * so follow-up prompts retain prior context without exceeding context budgets.
+ * Conservative turn-level provenance classifier.
+ * Legacy turns whose route cannot be verified as non-local cloud are treated as local-only
+ * so private offline context never leaks onto external providers.
  */
-export function buildBoundedHistoryMessages(
+export function isTurnLocalOnly(turn: Partial<CouncilTurn> | null | undefined): boolean {
+  if (!turn) return false;
+  if (turn.containsLocalOnlyContext === true) return true;
+  if (turn.containsLocalOnlyContext === false) return false;
+  if (turn.routingPolicy === 'local_only') return true;
+  if (turn.resolvedProvider === 'ollama' || isOllamaEngine(turn.engine)) return true;
+  if (turn.resolvedProvider === 'groq' || turn.resolvedProvider === 'openrouter') {
+    return false;
+  }
+  // Legacy turn missing route/provider or routed to custom/unknown endpoint: withhold external replay.
+  return true;
+}
+
+/**
+ * Selects bounded chronological completed turns eligible for history replay.
+ * When `forExternalRoute` is true, turns carrying local-only provenance are strictly excluded.
+ */
+export function selectBoundedHistoryTurns(
   session: UniversalChatSession | null | undefined,
   maxTurns = 6,
-  maxChars = 12_000
-): ChatMessage[] {
+  maxChars = 12_000,
+  options?: { forExternalRoute?: boolean }
+): { turns: CouncilTurn[]; messages: ChatMessage[]; omittedLocalCount: number } {
   if (!session || !Array.isArray(session.turns) || session.turns.length === 0) {
-    return [];
+    return { turns: [], messages: [], omittedLocalCount: 0 };
   }
 
-  const completed = session.turns.filter(
-    (t) =>
-      t &&
-      t.status === 'completed' &&
-      typeof t.userPrompt === 'string' &&
-      t.userPrompt.trim().length > 0 &&
-      typeof t.masterAnswer === 'string' &&
-      t.masterAnswer.trim().length > 0
-  );
+  let omittedLocalCount = 0;
+  const completed = session.turns.filter((t) => {
+    if (
+      !t ||
+      t.status !== 'completed' ||
+      typeof t.userPrompt !== 'string' ||
+      t.userPrompt.trim().length === 0 ||
+      typeof t.masterAnswer !== 'string' ||
+      t.masterAnswer.trim().length === 0
+    ) {
+      return false;
+    }
+    if (options?.forExternalRoute && isTurnLocalOnly(t)) {
+      omittedLocalCount += 1;
+      return false;
+    }
+    return true;
+  });
 
   const recent = completed.slice(-maxTurns);
   const selectedReversed: ChatMessage[] = [];
+  const selectedTurnsReversed: CouncilTurn[] = [];
   let remaining = Math.max(0, maxChars);
 
   const fitText = (text: string, budget: number): string => {
@@ -108,6 +143,7 @@ export function buildBoundedHistoryMessages(
     if (pairCost <= remaining) {
       selectedReversed.push({ role: 'assistant', content: assistantText });
       selectedReversed.push({ role: 'user', content: userText });
+      selectedTurnsReversed.push(turn);
       remaining -= pairCost;
     } else {
       // Single turn larger than maxChars: split remaining budget strictly without ever exceeding maxChars.
@@ -121,12 +157,31 @@ export function buildBoundedHistoryMessages(
       if (cappedUser) {
         selectedReversed.push({ role: 'user', content: cappedUser });
       }
+      if (cappedUser || cappedAssistant) {
+        selectedTurnsReversed.push(turn);
+      }
       remaining = 0;
       break;
     }
   }
 
-  return selectedReversed.reverse();
+  return {
+    turns: selectedTurnsReversed.reverse(),
+    messages: selectedReversed.reverse(),
+    omittedLocalCount,
+  };
+}
+
+/**
+ * Builds bounded chronological chat history messages from eligible session turns.
+ */
+export function buildBoundedHistoryMessages(
+  session: UniversalChatSession | null | undefined,
+  maxTurns = 6,
+  maxChars = 12_000,
+  options?: { forExternalRoute?: boolean }
+): ChatMessage[] {
+  return selectBoundedHistoryTurns(session, maxTurns, maxChars, options).messages;
 }
 
 export interface CouncilEvent {
@@ -161,6 +216,9 @@ export class CouncilEngine {
     const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const history = Array.isArray(options.history) ? options.history : [];
 
+    const baseSystemWithInstr = (rolePrompt: string): string =>
+      options.instructionSystemPrompt ? `${options.instructionSystemPrompt}\n\n${rolePrompt}` : rolePrompt;
+
     // Strict Local-only Council path: never sends member or synthesis calls to cloud providers.
     if (options.routingPolicy === 'local_only') {
       const ollamaEngine = options.ollamaModel ? `ollama:${options.ollamaModel}` : 'ollama';
@@ -168,7 +226,7 @@ export class CouncilEngine {
       const draftRes = await this.api.queryModel({
         modelKey: ollamaEngine,
         messages: [...history, { role: 'user', content: options.prompt }],
-        systemPrompt: 'You are an offline engineering assistant. Answer accurately, cite provided excerpts cleanly, and note any uncertainty.',
+        systemPrompt: baseSystemWithInstr('You are an offline engineering assistant. Answer accurately, cite provided excerpts cleanly, and note any uncertainty.'),
         routingPolicy: 'local_only',
         ollamaBaseUrl: options.ollamaBaseUrl,
         ollamaModel: options.ollamaModel,
@@ -270,6 +328,7 @@ export class CouncilEngine {
         usage: reviewed.usage || draftRes.usage,
         finishReason: effectiveFinishReason,
         completionOutcome: effectiveOutcome,
+        containsLocalOnlyContext: Boolean(options.containsLocalOnlyContext || options.routingPolicy === 'local_only'),
         status: 'completed',
       };
     }
@@ -288,12 +347,15 @@ export class CouncilEngine {
         const result = await this.api.queryModel({
           modelKey: key,
           messages: [...history, { role: 'user', content: options.prompt }],
-          systemPrompt: this.memberSystemPrompt(model.role, model.name),
+          systemPrompt: options.instructionSystemPrompt
+            ? `${options.instructionSystemPrompt}\n\n${this.memberSystemPrompt(model.role, model.name)}`
+            : this.memberSystemPrompt(model.role, model.name),
           routingPolicy: options.routingPolicy,
           responseLength: options.responseLength,
           groqKey: options.keys?.groqKey,
           openrouterKey: options.keys?.openrouterKey,
           signal: options.signal,
+          onBeforeFallback: options.onBeforeFallback,
         });
         return { key, model, result };
       })
@@ -453,6 +515,7 @@ export class CouncilEngine {
       responseLength: options.responseLength,
       finishReason,
       completionOutcome,
+      containsLocalOnlyContext: Boolean(options.containsLocalOnlyContext),
       status: 'completed',
       error: degraded && !synthesis.ok ? synthesis.error : undefined,
     };
@@ -507,14 +570,16 @@ export class CouncilEngine {
     const res = await this.api.queryModel({
       modelKey: targetKey,
       prompt: reviewPrompt,
-      systemPrompt:
-        'You are a careful technical peer reviewer. Verify claims strictly against the provided excerpts, call out uncertainties honestly, and return clean Markdown.',
+      systemPrompt: options.instructionSystemPrompt
+        ? `${options.instructionSystemPrompt}\n\nYou are a careful technical peer reviewer. Verify claims strictly against the provided excerpts, call out uncertainties honestly, and return clean Markdown.`
+        : 'You are a careful technical peer reviewer. Verify claims strictly against the provided excerpts, call out uncertainties honestly, and return clean Markdown.',
       routingPolicy: options.routingPolicy,
       groqKey: options.keys?.groqKey,
       openrouterKey: options.keys?.openrouterKey,
       ollamaBaseUrl: options.ollamaBaseUrl,
       ollamaModel: options.ollamaModel,
       signal: options.signal,
+      onBeforeFallback: options.onBeforeFallback,
       onDelta: options.onEvent ? (text) => {
         if (!options.signal?.aborted) this.emit(options, { phase: 'delta', text });
       } : undefined,
@@ -591,6 +656,7 @@ export class CouncilEngine {
       usage: res.usage,
       finishReason: res.finishReason,
       completionOutcome: res.completionOutcome || 'completed',
+      containsLocalOnlyContext: Boolean(options.containsLocalOnlyContext || options.routingPolicy === 'local_only'),
       latencyMs,
       status: 'completed',
     };
@@ -632,11 +698,14 @@ export class CouncilEngine {
     const critique = await this.api.queryModel({
       modelKey: reviewer.key,
       prompt: `User prompt:\n${options.prompt}\n\nDraft answers:\n${digest}\n\nReturn a compact critique: major disagreements, missing risks, and which draft is strongest.`,
-      systemPrompt: 'You are a blind reviewer. Be concise, specific, and critical. Do not invent facts.',
+      systemPrompt: options.instructionSystemPrompt
+        ? `${options.instructionSystemPrompt}\n\nYou are a blind reviewer. Be concise, specific, and critical. Do not invent facts.`
+        : 'You are a blind reviewer. Be concise, specific, and critical. Do not invent facts.',
       routingPolicy: options.routingPolicy,
       groqKey: options.keys?.groqKey,
       openrouterKey: options.keys?.openrouterKey,
       signal: options.signal,
+      onBeforeFallback: options.onBeforeFallback,
     });
 
     if (critique.ok) {
@@ -680,13 +749,15 @@ export class CouncilEngine {
     return this.api.queryModel({
       modelKey: leadModelKey,
       prompt,
-      systemPrompt:
-        'You are the OmniFree Council synthesizer. Produce one accurate, actionable answer. Prefer correctness over verbosity. If members disagree, explain the tradeoff briefly.',
+      systemPrompt: options.instructionSystemPrompt
+        ? `${options.instructionSystemPrompt}\n\nYou are the OmniFree Council synthesizer. Produce one accurate, actionable answer. Prefer correctness over verbosity. If members disagree, explain the tradeoff briefly.`
+        : 'You are the OmniFree Council synthesizer. Produce one accurate, actionable answer. Prefer correctness over verbosity. If members disagree, explain the tradeoff briefly.',
       routingPolicy: options.routingPolicy,
       responseLength: options.responseLength,
       groqKey: options.keys?.groqKey,
       openrouterKey: options.keys?.openrouterKey,
       signal: options.signal,
+      onBeforeFallback: options.onBeforeFallback,
       onDelta: options.onEvent ? (text) => {
         if (!options.signal?.aborted) this.emit(options, { phase: 'delta', text });
       } : undefined,
