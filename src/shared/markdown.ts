@@ -304,3 +304,63 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
 
   return blocks;
 }
+
+/**
+ * Returns the language string if a Markdown document ends inside an unclosed fenced code block,
+ * or null when all code fences are closed.
+ */
+export function findOpenCodeFenceLang(source: string): string | null {
+  const blocks = parseMarkdown(source);
+  if (blocks.length === 0) return null;
+  const last = blocks[blocks.length - 1];
+  if (last.type === 'code' && last.unclosed) {
+    return last.lang || 'text';
+  }
+  return null;
+}
+
+/**
+ * Builds an explicit continuation prompt targeting a specific truncated turn so follow-ups
+ * preserve the original prompt + cutoff tail even outside bounded conversation history.
+ */
+export function buildContinuationPrompt(
+  originalPrompt: string,
+  truncatedAnswer: string,
+  tailMaxChars = 3200
+): { prompt: string; openFenceLang: string | null } {
+  const cleanOriginal = String(originalPrompt || '').trim();
+  const fullAnswer = String(truncatedAnswer || '');
+  const tail = fullAnswer.length > tailMaxChars ? fullAnswer.slice(-tailMaxChars) : fullAnswer;
+  const openFenceLang = findOpenCodeFenceLang(fullAnswer);
+
+  const fenceGuidance = openFenceLang
+    ? `\n- IMPORTANT: Your previous output stopped inside an unclosed \`\`\`${openFenceLang} code block. Open your reply immediately with \`\`\`${openFenceLang} on its own line and continue from the exact cutoff line below without repeating already written lines.`
+    : '\n- Continue immediately from the exact cutoff point below without repeating already written sections.';
+
+  const prompt = [
+    'Continue the truncated response below from where it stopped at the output token limit.',
+    '',
+    'Original user prompt:',
+    cleanOriginal,
+    '',
+    'Exact cutoff tail of previous answer:',
+    '<<<CUTOFF_TAIL',
+    tail,
+    'CUTOFF_TAIL',
+    '',
+    `Instructions:${fenceGuidance}`,
+  ].join('\n');
+
+  return { prompt, openFenceLang };
+}
+
+/**
+ * Ensures a continuation reply following a mid-code-fence cutoff still renders cleanly in Markdown
+ * even if the model omits repeating the opening ```lang fence.
+ */
+export function normalizeFenceContinuation(reply: string, openFenceLang: string | null): string {
+  const raw = String(reply || '');
+  if (!openFenceLang || !raw.trim()) return raw;
+  if (/^\s*```/.test(raw)) return raw;
+  return `\`\`\`${openFenceLang}\n${raw.replace(/^\n+/, '')}`;
+}

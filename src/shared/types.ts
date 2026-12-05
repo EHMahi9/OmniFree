@@ -358,8 +358,20 @@ export interface ModelContribution {
   response: string;
   score?: number;
   critique?: string;
+  finishReason?: string;
+  completionOutcome?: CompletionOutcome;
   latencyMs: number;
 }
+
+export type CompletionOutcome =
+  | 'completed'
+  | 'output_limit'
+  | 'interrupted'
+  | 'stopped'
+  | 'timeout'
+  | 'error';
+
+export type ResponseLengthMode = 'standard' | 'long';
 
 export interface CouncilTurn {
   id: string;
@@ -390,6 +402,11 @@ export interface CouncilTurn {
   estimatedCostUsd?: number;
   latencyMs?: number;
   reviewOfTurnId?: string;
+  continuationOfTurnId?: string;
+  responseLength?: ResponseLengthMode;
+  effectiveMaxTokens?: number;
+  finishReason?: string;
+  completionOutcome?: CompletionOutcome;
   status: 'generating' | 'critiquing' | 'synthesizing' | 'completed' | 'stopped' | 'cancelled' | 'error';
   error?: string;
 }
@@ -478,6 +495,8 @@ export interface OmniQueryParams {
   engine: OmniEngine;
   prompt: string;
   routingPolicy?: RoutingPolicy;
+  responseLength?: ResponseLengthMode;
+  continueFromTurnId?: string;
   attachments?: string[];
   includeProjectSearch?: boolean;
   workspacePath?: string;
@@ -499,6 +518,8 @@ export interface QueryStreamEvent {
   memberName?: string;
   text?: string;
   citations?: WorkspaceCitation[];
+  finishReason?: string;
+  completionOutcome?: CompletionOutcome;
   ok?: boolean;
 }
 
@@ -513,6 +534,11 @@ export interface OmniQueryResult {
   resolvedModelLabel?: string;
   resolvedProvider?: RuntimeProvider;
   routingPolicy?: RoutingPolicy;
+  responseLength?: ResponseLengthMode;
+  effectiveMaxTokens?: number;
+  finishReason?: string;
+  completionOutcome?: CompletionOutcome;
+  continuationOfTurnId?: string;
   latencyMs?: number;
   quorum?: string;
   consensusScore?: number;

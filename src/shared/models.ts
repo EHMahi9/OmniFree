@@ -9,6 +9,7 @@ export type ModelProvider = 'groq' | 'openrouter' | 'ollama' | 'custom';
 export type ModelTier = 'free' | 'pro';
 export type ModelRole = 'architect' | 'implementation' | 'auditor' | 'reviewer' | 'synthesizer' | 'general';
 export type RoutingPolicy = 'local_only' | 'free_cloud' | 'paid_cloud';
+export type ResponseLengthMode = 'standard' | 'long';
 
 export type ModelKey =
   | 'gpt-oss-120b'
@@ -40,6 +41,7 @@ export interface ModelDefinition {
   tier: ModelTier;
   contextTokens: number;
   maxTokens: number;
+  longMaxTokens?: number;
   temperature: number;
   strengths: string;
   fallbackKeys: ModelKey[];
@@ -56,6 +58,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelDefinition> = {
     tier: 'free',
     contextTokens: 131072,
     maxTokens: 4096,
+    longMaxTokens: 8192,
     temperature: 0.5,
     strengths: 'Architecture, system design, long-context reasoning',
     fallbackKeys: ['gpt-oss-20b', 'nemotron-ultra'],
@@ -443,4 +446,32 @@ export function isPolicyAllowed(
 
 export function modelsForProvider(provider: 'groq' | 'openrouter'): ModelDefinition[] {
   return MODEL_KEYS.map((key) => MODEL_CATALOG[key]).filter((model) => model.provider === provider);
+}
+
+/** Maximum completion tokens verified for a model (supports opt-in 8,192 Long on verified routes). */
+export function getModelMaxOutputCeiling(model: ModelDefinition): number {
+  return Math.max(model.maxTokens, model.longMaxTokens ?? model.maxTokens);
+}
+
+/** Returns true when switching to Long (8,192) raises output limit for the selected engine. */
+export function supportsLongOutput(engine?: string | null): boolean {
+  const resolved = resolveModelKey(engine);
+  if (!resolved) return false;
+  return getModelMaxOutputCeiling(MODEL_CATALOG[resolved]) > MODEL_CATALOG[resolved].maxTokens;
+}
+
+/** Resolves one effective max_tokens budget for both spend reservation and provider dispatch. */
+export function resolveEffectiveMaxTokens(
+  model: ModelDefinition,
+  requestedMaxTokens?: number,
+  responseLength?: ResponseLengthMode
+): number {
+  const ceiling = getModelMaxOutputCeiling(model);
+  if (typeof requestedMaxTokens === 'number' && Number.isFinite(requestedMaxTokens) && requestedMaxTokens > 0) {
+    return Math.max(256, Math.min(Math.floor(requestedMaxTokens), ceiling));
+  }
+  if (responseLength === 'long') {
+    return Math.max(model.maxTokens, model.longMaxTokens ?? model.maxTokens);
+  }
+  return model.maxTokens;
 }
