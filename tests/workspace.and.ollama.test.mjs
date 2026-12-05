@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  parseInlines,
+} from '../dist-electron/shared/markdown.js';
+import {
   extractArtifactsFromMarkdown,
 } from '../dist-electron/shared/artifacts.js';
 import {
@@ -335,6 +338,9 @@ test('Theme tokens & UI guards: slate WCAG AA palette, Bangla fonts, IME Enter g
   const layout = fs.readFileSync(path.join(root, 'src/renderer/src/components/layout/ModernAppLayout.tsx'), 'utf-8');
   assert.doesNotMatch(layout, /Llama 3\.3 70B/);
   assert.match(layout, /setDraftPrompt/);
+
+  const tokens = parseInlines('line1<br>line2<br/>line3');
+  assert.equal(tokens.filter((t) => t.type === 'br').length, 2);
 });
 
 test('Local-only privacy: blocks remote Ollama URLs and rejects HTTP redirects', async () => {

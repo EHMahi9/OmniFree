@@ -3,7 +3,8 @@ export type InlineToken =
   | { type: 'code'; text: string }
   | { type: 'strong'; text: string }
   | { type: 'em'; text: string }
-  | { type: 'link'; text: string; href: string };
+  | { type: 'link'; text: string; href: string }
+  | { type: 'br' };
 
 export type MarkdownBlock =
   | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; inlines: InlineToken[] }
@@ -44,6 +45,17 @@ export function parseInlines(input: string): InlineToken[] {
   };
 
   while (i < input.length) {
+    // Explicit safe line breaks commonly emitted inside Markdown tables (<br>, <br/>, <br />)
+    if (input[i] === '<') {
+      const brMatch = /^<br\s*\/?>/i.exec(input.slice(i));
+      if (brMatch) {
+        flushPlain();
+        tokens.push({ type: 'br' });
+        i += brMatch[0].length;
+        continue;
+      }
+    }
+
     // Inline code: `...`
     if (input[i] === '`') {
       const end = input.indexOf('`', i + 1);

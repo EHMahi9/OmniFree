@@ -33,6 +33,9 @@ const InlineTokens: React.FC<{ tokens: InlineToken[] }> = ({ tokens }) => (
       if (tok.type === 'em') {
         return <em key={idx}>{tok.text}</em>;
       }
+      if (tok.type === 'br') {
+        return <br key={idx} />;
+      }
       if (tok.type === 'link') {
         return (
           <a
