@@ -2,9 +2,9 @@ import { isLoopbackHostname } from '../../shared/models';
 import type { OllamaModelInfo, OllamaStatus } from '../../shared/types';
 import {
   ApiError,
+  executeChatCompletion,
   fetchJson,
-  streamSse,
-  type ApiErrorCode,
+  type ChatCompletionResult,
   type ChatMessage,
   type StreamOptions,
 } from './http-client';
@@ -21,19 +21,7 @@ export interface OllamaCompletionOptions {
   onDelta?: (delta: string, accumulated: string) => void;
 }
 
-export interface OllamaCompletionResult {
-  ok: boolean;
-  content?: string;
-  model?: string;
-  latencyMs: number;
-  usage?: {
-    promptTokens: number;
-    completionTokens: number;
-    totalTokens: number;
-  };
-  error?: string;
-  code?: ApiErrorCode;
-}
+export type OllamaCompletionResult = ChatCompletionResult;
 
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 
@@ -207,42 +195,11 @@ export class OllamaProvider {
       rejectRedirects: Boolean(options.requireLoopback) || !isRemote,
     };
 
-    try {
-      if (typeof options.onDelta === 'function') {
-        const streamed = await streamSse({ ...base, onDelta: options.onDelta });
-        return {
-          ok: true,
-          content: streamed.content,
-          model: streamed.model || modelName,
-          latencyMs: streamed.latencyMs,
-          usage: streamed.usage,
-        };
-      }
-
-      const { data, latencyMs } = await fetchJson<any>(base);
-      const choice = data?.choices?.[0];
-      const content = choice?.message?.content ?? data?.message?.content ?? '';
-      return {
-        ok: true,
-        content: typeof content === 'string' ? content : JSON.stringify(content),
-        model: data?.model || modelName,
-        latencyMs,
-        usage: data?.usage
-          ? {
-              promptTokens: data.usage.prompt_tokens || 0,
-              completionTokens: data.usage.completion_tokens || 0,
-              totalTokens: data.usage.total_tokens || 0,
-            }
-          : undefined,
-      };
-    } catch (err: any) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        error: err?.message || `Ollama request failed at ${target}.`,
-        code: err?.code || 'NETWORK',
-      };
-    }
+    return executeChatCompletion(base, {
+      fallbackModel: modelName,
+      fallbackError: `Ollama request failed at ${target}.`,
+      onDelta: options.onDelta,
+    });
   }
 
   /** Pulls a model into the local Ollama daemon via POST /api/pull (loopback-enforced). */

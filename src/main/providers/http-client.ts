@@ -1,4 +1,5 @@
 import type { ModelProvider } from '../../shared/models';
+import type { CompletionOutcome } from '../../shared/types';
 
 export type ApiErrorCode =
   | 'AUTH'
@@ -10,12 +11,21 @@ export type ApiErrorCode =
   | 'ABORTED'
   | 'UNKNOWN';
 
+export interface TokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
 export class ApiError extends Error {
   public readonly code: ApiErrorCode;
   public readonly status?: number;
   public retryAfterMs?: number;
   public readonly retryable: boolean;
   public readonly provider?: ModelProvider;
+  public readonly partialContent?: string;
+  public readonly partialUsage?: TokenUsage;
+  public readonly finishReason?: string;
 
   constructor(
     code: ApiErrorCode,
@@ -25,6 +35,9 @@ export class ApiError extends Error {
       retryAfterMs?: number;
       retryable?: boolean;
       provider?: ModelProvider;
+      partialContent?: string;
+      partialUsage?: TokenUsage;
+      finishReason?: string;
     } = {}
   ) {
     super(message);
@@ -34,7 +47,27 @@ export class ApiError extends Error {
     this.retryAfterMs = options.retryAfterMs;
     this.retryable = options.retryable ?? false;
     this.provider = options.provider;
+    this.partialContent = options.partialContent;
+    this.partialUsage = options.partialUsage;
+    this.finishReason = options.finishReason;
   }
+}
+
+export function classifyCompletionOutcome(
+  finishReason?: string | null,
+  interrupted = false
+): CompletionOutcome {
+  const normalized = String(finishReason || '').trim().toLowerCase();
+  if (normalized === 'length' || normalized === 'max_tokens' || normalized === 'max_output_tokens') {
+    return 'output_limit';
+  }
+  if (interrupted) {
+    return 'interrupted';
+  }
+  if (normalized === 'error' || normalized === 'failed') {
+    return 'error';
+  }
+  return 'completed';
 }
 
 export interface ChatMessage {
@@ -63,13 +96,24 @@ export interface JsonResponse<T> {
 export interface StreamResponse {
   content: string;
   model?: string;
-  usage?: {
-    promptTokens: number;
-    completionTokens: number;
-    totalTokens: number;
-  };
+  usage?: TokenUsage;
+  finishReason?: string;
+  completionOutcome: CompletionOutcome;
+  interrupted?: boolean;
   latencyMs: number;
   requestId: string;
+}
+
+export interface ChatCompletionResult {
+  ok: boolean;
+  content?: string;
+  model?: string;
+  latencyMs: number;
+  usage?: TokenUsage;
+  finishReason?: string;
+  completionOutcome?: CompletionOutcome;
+  error?: string;
+  code?: ApiErrorCode;
 }
 
 export interface StreamOptions extends RequestOptions {
@@ -355,7 +399,9 @@ export async function streamSse(options: StreamOptions): Promise<StreamResponse>
   let buffer = '';
   let content = '';
   let model: string | undefined;
-  let usage: StreamResponse['usage'];
+  let usage: TokenUsage | undefined;
+  let finishReason: string | undefined;
+  let sawDone = false;
 
   const onBodyAbort = (): void => {
     reader.cancel().catch(() => {});
@@ -376,24 +422,54 @@ export async function streamSse(options: StreamOptions): Promise<StreamResponse>
     if (dataLines.length === 0) return false;
 
     for (const payload of dataLines) {
-      if (payload.trim() === '[DONE]') return true;
+      if (payload.trim() === '[DONE]') {
+        sawDone = true;
+        return true;
+      }
+      let parsed: any;
       try {
-        const parsed: any = JSON.parse(payload);
-        if (parsed?.model) model = parsed.model;
-        if (parsed?.usage) {
-          usage = {
-            promptTokens: parsed.usage.prompt_tokens ?? parsed.usage.promptTokens ?? 0,
-            completionTokens: parsed.usage.completion_tokens ?? parsed.usage.completionTokens ?? 0,
-            totalTokens: parsed.usage.total_tokens ?? parsed.usage.totalTokens ?? 0,
-          };
-        }
-        const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content;
-        if (typeof delta === 'string' && delta.length > 0) {
-          content += delta;
-          options.onDelta?.(delta, content);
-        }
+        parsed = JSON.parse(payload);
       } catch {
         // A malformed SSE frame should not destroy the whole response.
+        continue;
+      }
+      if (parsed?.error) {
+        const errMessage =
+          parsed.error?.message ||
+          (typeof parsed.error === 'string' ? parsed.error : '') ||
+          parsed?.message ||
+          'Provider returned an in-stream error.';
+        const status = typeof parsed.error?.code === 'number' ? parsed.error.code : undefined;
+        const mappedCode: ApiErrorCode =
+          status === 401 || status === 403
+            ? 'AUTH'
+            : status === 429
+              ? 'RATE_LIMIT'
+              : 'NETWORK';
+        throw new ApiError(mappedCode, errMessage, {
+          status,
+          provider: options.provider,
+          partialContent: content || undefined,
+          partialUsage: usage,
+          finishReason: finishReason || 'error',
+        });
+      }
+      if (parsed?.model) model = parsed.model;
+      if (parsed?.usage) {
+        usage = {
+          promptTokens: parsed.usage.prompt_tokens ?? parsed.usage.promptTokens ?? 0,
+          completionTokens: parsed.usage.completion_tokens ?? parsed.usage.completionTokens ?? 0,
+          totalTokens: parsed.usage.total_tokens ?? parsed.usage.totalTokens ?? 0,
+        };
+      }
+      const rawReason = parsed?.choices?.[0]?.finish_reason ?? parsed?.done_reason;
+      if (typeof rawReason === 'string' && rawReason.trim().length > 0) {
+        finishReason = rawReason.trim();
+      }
+      const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content;
+      if (typeof delta === 'string' && delta.length > 0) {
+        content += delta;
+        options.onDelta?.(delta, content);
       }
     }
     return false;
@@ -405,9 +481,17 @@ export async function streamSse(options: StreamOptions): Promise<StreamResponse>
         if (timeout.timedOut()) {
           throw new ApiError('TIMEOUT', `Request timed out after ${timeoutMs} ms.`, {
             provider: options.provider,
+            partialContent: content || undefined,
+            partialUsage: usage,
+            finishReason,
           });
         }
-        throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+        throw new ApiError('ABORTED', 'Request aborted by user.', {
+          provider: options.provider,
+          partialContent: content || undefined,
+          partialUsage: usage,
+          finishReason,
+        });
       }
 
       const { done, value } = await reader.read();
@@ -415,9 +499,17 @@ export async function streamSse(options: StreamOptions): Promise<StreamResponse>
         if (timeout.timedOut()) {
           throw new ApiError('TIMEOUT', `Request timed out after ${timeoutMs} ms.`, {
             provider: options.provider,
+            partialContent: content || undefined,
+            partialUsage: usage,
+            finishReason,
           });
         }
-        throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+        throw new ApiError('ABORTED', 'Request aborted by user.', {
+          provider: options.provider,
+          partialContent: content || undefined,
+          partialUsage: usage,
+          finishReason,
+        });
       }
       if (done) break;
       if (value && value.byteLength > 0) {
@@ -433,7 +525,18 @@ export async function streamSse(options: StreamOptions): Promise<StreamResponse>
         buffer = buffer.slice(boundary + 2);
         if (consumeEvent(event)) {
           reader.cancel().catch(() => {});
-          return { content, model, usage, latencyMs: Date.now() - started, requestId };
+          const interrupted = !sawDone && !finishReason;
+          const completionOutcome = classifyCompletionOutcome(finishReason, interrupted);
+          return {
+            content,
+            model,
+            usage,
+            finishReason,
+            completionOutcome,
+            interrupted,
+            latencyMs: Date.now() - started,
+            requestId,
+          };
         }
         boundary = buffer.indexOf('\n\n');
       }
@@ -441,21 +544,145 @@ export async function streamSse(options: StreamOptions): Promise<StreamResponse>
 
     if (buffer.trim().length > 0) consumeEvent(buffer);
   } catch (err: any) {
-    if (err instanceof ApiError) throw err;
+    reader.cancel().catch(() => {});
+    if (err instanceof ApiError) {
+      if (!err.partialContent && content) {
+        throw new ApiError(err.code, err.message, {
+          status: err.status,
+          retryAfterMs: err.retryAfterMs,
+          retryable: err.retryable,
+          provider: err.provider ?? options.provider,
+          partialContent: content,
+          partialUsage: err.partialUsage ?? usage,
+          finishReason: err.finishReason ?? finishReason,
+        });
+      }
+      throw err;
+    }
     if (timeout.timedOut()) {
       throw new ApiError('TIMEOUT', `Request timed out after ${timeoutMs} ms.`, {
         provider: options.provider,
+        partialContent: content || undefined,
+        partialUsage: usage,
+        finishReason,
       });
     }
     if (options.signal?.aborted || err?.name === 'AbortError') {
-      throw new ApiError('ABORTED', 'Request aborted by user.', { provider: options.provider });
+      throw new ApiError('ABORTED', 'Request aborted by user.', {
+        provider: options.provider,
+        partialContent: content || undefined,
+        partialUsage: usage,
+        finishReason,
+      });
     }
-    throw err;
+    throw new ApiError('NETWORK', err?.message || 'Stream interrupted.', {
+      provider: options.provider,
+      partialContent: content || undefined,
+      partialUsage: usage,
+      finishReason,
+    });
   } finally {
     timeout.controller.signal.removeEventListener('abort', onBodyAbort);
     reader.releaseLock();
     timeout.cleanup();
   }
 
-  return { content, model, usage, latencyMs: Date.now() - started, requestId };
+  const interrupted = !sawDone && !finishReason;
+  const effectiveReason = interrupted ? 'eof' : finishReason;
+  return {
+    content,
+    model,
+    usage,
+    finishReason: effectiveReason,
+    completionOutcome: classifyCompletionOutcome(effectiveReason, interrupted),
+    interrupted,
+    latencyMs: Date.now() - started,
+    requestId,
+  };
+}
+
+/** Shared OpenAI-compatible completion runner used by all direct provider adapters. */
+export async function executeChatCompletion(
+  base: Omit<StreamOptions, 'onDelta'>,
+  options: {
+    fallbackModel?: string;
+    fallbackError: string;
+    onDelta?: (delta: string, accumulated: string) => void;
+  }
+): Promise<ChatCompletionResult> {
+  try {
+    if (typeof options.onDelta === 'function') {
+      const streamed = await streamSse({ ...base, onDelta: options.onDelta });
+      if (streamed.interrupted) {
+        return {
+          ok: false,
+          content: streamed.content,
+          model: streamed.model || options.fallbackModel,
+          latencyMs: streamed.latencyMs,
+          usage: streamed.usage,
+          finishReason: streamed.finishReason || 'eof',
+          completionOutcome: 'interrupted',
+          error: 'Response stream ended unexpectedly before completion (missing terminal signal).',
+          code: 'NETWORK',
+        };
+      }
+      return {
+        ok: true,
+        content: streamed.content,
+        model: streamed.model || options.fallbackModel,
+        latencyMs: streamed.latencyMs,
+        usage: streamed.usage,
+        finishReason: streamed.finishReason,
+        completionOutcome: streamed.completionOutcome,
+      };
+    }
+
+    const { data, latencyMs } = await fetchJson<any>(base);
+    const choice = data?.choices?.[0];
+    const msg = choice?.message?.content ?? choice?.delta?.content ?? data?.message?.content ?? '';
+    const content = typeof msg === 'string' ? msg : JSON.stringify(msg);
+    const rawReason = choice?.finish_reason ?? data?.done_reason;
+    const finishReason = typeof rawReason === 'string' && rawReason.trim().length > 0 ? rawReason.trim() : undefined;
+    const completionOutcome = classifyCompletionOutcome(finishReason, false);
+    const usage: TokenUsage | undefined = data?.usage
+      ? {
+          promptTokens: data.usage.prompt_tokens ?? data.usage.promptTokens ?? 0,
+          completionTokens: data.usage.completion_tokens ?? data.usage.completionTokens ?? 0,
+          totalTokens: data.usage.total_tokens ?? data.usage.totalTokens ?? 0,
+        }
+      : undefined;
+
+    return {
+      ok: true,
+      content,
+      model: data?.model || options.fallbackModel,
+      latencyMs,
+      usage,
+      finishReason,
+      completionOutcome,
+    };
+  } catch (err: any) {
+    const apiErr = err instanceof ApiError ? err : null;
+    const code: ApiErrorCode = apiErr?.code || 'UNKNOWN';
+    const partialContent = apiErr?.partialContent;
+    const completionOutcome: CompletionOutcome =
+      code === 'ABORTED'
+        ? 'stopped'
+        : code === 'TIMEOUT'
+          ? 'timeout'
+          : partialContent
+            ? 'interrupted'
+            : 'error';
+    return {
+      ok: false,
+      content: partialContent,
+      model: options.fallbackModel,
+      latencyMs: 0,
+      usage: apiErr?.partialUsage,
+      finishReason: apiErr?.finishReason,
+      completionOutcome,
+      error: apiErr?.message || err?.message || options.fallbackError,
+      code,
+    };
+  }
 }

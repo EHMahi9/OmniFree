@@ -1,9 +1,10 @@
 import { isLoopbackHostname } from '../../shared/models';
 import {
   ApiError,
+  executeChatCompletion,
   fetchJson,
-  streamSse,
   type ApiErrorCode,
+  type ChatCompletionResult,
   type ChatMessage,
   type StreamOptions,
 } from './http-client';
@@ -21,19 +22,7 @@ export interface CustomCompletionOptions {
   onDelta?: (delta: string, accumulated: string) => void;
 }
 
-export interface CustomCompletionResult {
-  ok: boolean;
-  content?: string;
-  model?: string;
-  latencyMs: number;
-  usage?: {
-    promptTokens: number;
-    completionTokens: number;
-    totalTokens: number;
-  };
-  error?: string;
-  code?: ApiErrorCode;
-}
+export type CustomCompletionResult = ChatCompletionResult;
 
 export function normalizeCustomBaseUrl(raw?: string, requireLoopback = false): { url: string; isRemote: boolean } {
   const candidate = typeof raw === 'string' ? raw.trim() : '';
@@ -208,41 +197,10 @@ export class CustomOpenAiProvider {
       rejectRedirects: Boolean(options.requireLoopback) || !isRemote,
     };
 
-    try {
-      if (typeof options.onDelta === 'function') {
-        const streamed = await streamSse({ ...base, onDelta: options.onDelta });
-        return {
-          ok: true,
-          content: streamed.content,
-          model: streamed.model || modelName,
-          latencyMs: streamed.latencyMs,
-          usage: streamed.usage,
-        };
-      }
-
-      const { data, latencyMs } = await fetchJson<any>(base);
-      const choice = data?.choices?.[0];
-      const msg = choice?.message?.content ?? choice?.delta?.content ?? '';
-      return {
-        ok: true,
-        content: typeof msg === 'string' ? msg : JSON.stringify(msg),
-        model: data?.model || modelName,
-        latencyMs,
-        usage: data?.usage
-          ? {
-              promptTokens: data.usage.prompt_tokens || 0,
-              completionTokens: data.usage.completion_tokens || 0,
-              totalTokens: data.usage.total_tokens || 0,
-            }
-          : undefined,
-      };
-    } catch (err: any) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        error: err?.message || `Custom provider request failed (${target}).`,
-        code: err?.code || 'UNKNOWN',
-      };
-    }
+    return executeChatCompletion(base, {
+      fallbackModel: modelName,
+      fallbackError: `Custom provider request failed (${target}).`,
+      onDelta: options.onDelta,
+    });
   }
 }

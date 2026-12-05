@@ -1,11 +1,12 @@
 import type { ModelProvider } from '../../shared/models';
 import {
   ApiError,
+  executeChatCompletion,
   fetchJson,
-  streamSse,
-  type ApiErrorCode,
+  type ChatCompletionResult,
   type ChatMessage,
   type StreamOptions,
+  type TokenUsage,
 } from './http-client';
 
 export interface OpenRouterCompletionOptions {
@@ -19,21 +20,8 @@ export interface OpenRouterCompletionOptions {
   onDelta?: (delta: string, accumulated: string) => void;
 }
 
-export interface OpenRouterUsage {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-}
-
-export interface OpenRouterCompletionResult {
-  ok: boolean;
-  content?: string;
-  model?: string;
-  latencyMs: number;
-  usage?: OpenRouterUsage;
-  error?: string;
-  code?: ApiErrorCode;
-}
+export type OpenRouterUsage = TokenUsage;
+export type OpenRouterCompletionResult = ChatCompletionResult;
 
 export interface OpenRouterModelInfo {
   id: string;
@@ -119,39 +107,10 @@ export class OpenRouterProvider {
       provider: this.provider,
     };
 
-    try {
-      if (typeof options.onDelta === 'function') {
-        const streamed = await streamSse({ ...base, onDelta: options.onDelta });
-        return {
-          ok: true,
-          content: streamed.content,
-          model: streamed.model,
-          latencyMs: streamed.latencyMs,
-          usage: streamed.usage,
-        };
-      }
-
-      const { data, latencyMs } = await fetchJson<any>(base);
-      const choice = data?.choices?.[0];
-      return {
-        ok: true,
-        content: choice?.message?.content || '',
-        model: data?.model,
-        latencyMs,
-        usage: {
-          promptTokens: data?.usage?.prompt_tokens ?? 0,
-          completionTokens: data?.usage?.completion_tokens ?? 0,
-          totalTokens: data?.usage?.total_tokens ?? 0,
-        },
-      };
-    } catch (err: any) {
-      const error = err instanceof ApiError ? err : null;
-      return {
-        ok: false,
-        latencyMs: 0,
-        error: error?.message || err?.message || 'OpenRouter request failed.',
-        code: error?.code || 'UNKNOWN',
-      };
-    }
+    return executeChatCompletion(base, {
+      fallbackModel: options.model,
+      fallbackError: 'OpenRouter request failed.',
+      onDelta: options.onDelta,
+    });
   }
 }
