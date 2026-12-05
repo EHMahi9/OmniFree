@@ -18,6 +18,7 @@ import { ProjectIndexService } from './workspace/project-index';
 import { CouncilEngine, buildBoundedHistoryMessages } from './consensus/council-engine';
 import { SecretStore, maskSecret, normalizeSecretInput } from './security/secret-store';
 import { computeDecisionPacketHash } from '../shared/schema';
+import { buildContinuationPrompt, normalizeFenceContinuation } from '../shared/markdown';
 import {
   DEFAULT_COUNCIL_MEMBERS,
   getModel,
@@ -32,12 +33,14 @@ import {
 import type {
   AppMetadata,
   ArtifactKind,
+  CompletionOutcome,
   ConsensusDepthMode,
   CouncilTurn,
   OmniEngine,
   OrchestratorSessionState,
   ProviderId,
   ProviderState,
+  ResponseLengthMode,
   RoutingPolicy,
   RuntimeProvider,
   UniversalAppSettings
@@ -1110,6 +1113,8 @@ handleRendererRequest('omni:query', async (_event, params: {
   engine: OmniEngine;
   prompt: string;
   routingPolicy?: RoutingPolicy;
+  responseLength?: ResponseLengthMode;
+  continueFromTurnId?: string;
   attachments?: string[];
   includeProjectSearch?: boolean;
   temperature?: number;
@@ -1118,15 +1123,43 @@ handleRendererRequest('omni:query', async (_event, params: {
   leadModel?: ProviderId | string;
   selectedModels?: Array<ProviderId | string>;
 }) => {
-  if (typeof params?.prompt !== 'string' || !params.prompt.trim()) {
+  if (!params?.continueFromTurnId && (typeof params?.prompt !== 'string' || !params.prompt.trim())) {
     return { ok: false, error: 'Empty prompt.' };
   }
 
-  const prompt = params.prompt.trim();
   const queryId = params.queryId || `query-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   if (typeof queryId !== 'string' || activeQueries.has(queryId)) {
     return { ok: false, error: 'Invalid or already active query ID.' };
   }
+  const existingSession = params.sessionId ? sessionManager.getSession(params.sessionId) : null;
+  let continuationOfTurnId: string | undefined;
+  let continuationPromptOverride: string | undefined;
+  let continuationOpenFenceLang: string | null = null;
+  let historySession = existingSession;
+  if (params.continueFromTurnId) {
+    const targetIdx = existingSession?.turns.findIndex((t) => t.id === params.continueFromTurnId) ?? -1;
+    if (!existingSession || targetIdx === -1) {
+      return {
+        ok: false,
+        queryId,
+        sessionId: params.sessionId,
+        error: 'Target truncated response could not be found in this session.',
+      };
+    }
+    const targetTurn = existingSession.turns[targetIdx];
+    continuationOfTurnId = targetTurn.id;
+    const builtContinuation = buildContinuationPrompt(targetTurn.userPrompt, targetTurn.masterAnswer);
+    continuationPromptOverride = builtContinuation.prompt;
+    continuationOpenFenceLang = builtContinuation.openFenceLang;
+    historySession = {
+      ...existingSession,
+      turns: existingSession.turns.slice(0, targetIdx),
+    };
+  }
+
+  const prompt = (typeof params.prompt === 'string' && params.prompt.trim())
+    ? params.prompt.trim()
+    : 'Continue generating from previous cutoff';
   const routingPolicy: RoutingPolicy = params.routingPolicy || appSettings.routingPolicy || 'free_cloud';
   const isCouncil = params.engine === 'council_pro';
   const requiresPro = (isCouncil && routingPolicy !== 'local_only') || isPaidEngine(params.engine);
@@ -1157,7 +1190,7 @@ handleRendererRequest('omni:query', async (_event, params: {
 
   const councilMembers = isCouncil ? resolveCouncilModels(params.selectedModels) : [];
   const keys = getEffectiveKeys();
-  const history = params.sessionId ? buildBoundedHistoryMessages(sessionManager.getSession(params.sessionId)) : [];
+  const history = params.sessionId ? buildBoundedHistoryMessages(historySession) : [];
   const creditReservation = tryReserveProCredit(queryId, requiresPro);
   if (!creditReservation.allowed) {
     broadcastLog(`\n[OmniFree Gate] ${isCouncil ? 'Council' : 'Paid model'} blocked: Council Pro required.\n`);
@@ -1179,6 +1212,8 @@ handleRendererRequest('omni:query', async (_event, params: {
     memberName?: string;
     text?: string;
     citations?: ReturnType<typeof projectIndex.search>['citations'];
+    finishReason?: string;
+    completionOutcome?: CompletionOutcome;
     ok?: boolean;
   }): void => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1187,7 +1222,7 @@ handleRendererRequest('omni:query', async (_event, params: {
   };
 
   const contextBundle = projectIndex.buildContextBundle({
-    query: prompt,
+    query: continuationPromptOverride || prompt,
     attachments: params.attachments,
     includeProjectSearch: params.includeProjectSearch,
   });
@@ -1197,9 +1232,10 @@ handleRendererRequest('omni:query', async (_event, params: {
   if (contextBundle.citations.length > 0) {
     emit({ phase: 'citations', citations: contextBundle.citations, ok: true });
   }
+  const basePromptText = continuationPromptOverride || prompt;
   const effectivePrompt = contextBundle.promptPrefix
-    ? `${contextBundle.promptPrefix}\n\nUser request:\n${prompt}`
-    : prompt;
+    ? `${contextBundle.promptPrefix}\n\nUser request:\n${basePromptText}`
+    : basePromptText;
 
   const requestedLead = resolveModelKey(leadModel);
   const leadModelForCouncil = requestedLead && !hasApiKeyForProvider(getModel(requestedLead).provider)
@@ -1208,6 +1244,7 @@ handleRendererRequest('omni:query', async (_event, params: {
 
   broadcastLog(`\n[OmniFree Router] Policy: ${routingPolicy} | Engine: ${params.engine} | Prompt: "${prompt.slice(0, 60)}..."\n`);
 
+  let streamedSoFar = '';
   try {
     let response = '';
     let quorum = '1/1';
@@ -1215,16 +1252,20 @@ handleRendererRequest('omni:query', async (_event, params: {
     let latencyMs = 0;
     let degraded = false;
     let resolvedModelLabel: string = params.engine;
-    let resolvedProvider: RuntimeProvider = isOllamaEngine(params.engine) ? 'ollama' : 'groq';
+    let resolvedProvider: RuntimeProvider = isOllamaEngine(params.engine) ? 'ollama' : isCustomEngine(params.engine) ? 'custom' : 'groq';
     let usage: CouncilTurn['usage'];
     let estimatedCostUsd = 0;
     let contributions: CouncilTurn['contributions'] = [];
+    let finishReason: string | undefined;
+    let completionOutcome: CompletionOutcome = 'completed';
+    let effectiveMaxTokens: number | undefined;
 
     if (isCouncil) {
       const turn = await councilEngine.run({
         prompt: effectivePrompt,
         history,
         depthMode,
+        responseLength: params.responseLength,
         leadModelKey: leadModelForCouncil,
         memberKeys: councilMembers,
         sessionId: params.sessionId,
@@ -1234,6 +1275,7 @@ handleRendererRequest('omni:query', async (_event, params: {
         keys,
         signal: controller.signal,
         onEvent: (event) => {
+          if (event.phase === 'delta' && event.text) streamedSoFar += event.text;
           emit(event);
           if (event.phase !== 'delta') {
             broadcastLog(`[Council] ${event.phase}${event.memberName ? `: ${event.memberName}` : ''}\n`);
@@ -1243,11 +1285,38 @@ handleRendererRequest('omni:query', async (_event, params: {
 
       if (turn.status === 'cancelled' || controller.signal.aborted) {
         broadcastLog(`[OmniFree Router] Council query cancelled by user.\n`);
-        return { ok: false, cancelled: true, error: turn.error || 'Query stopped by user.', queryId, sessionId: params.sessionId };
+        const partial = (turn.masterAnswer || streamedSoFar).trimEnd();
+        if (params.sessionId) {
+          sessionManager.appendTurn(params.sessionId, {
+            ...turn,
+            id: `turn-${queryId}`,
+            runId: queryId,
+            sessionId: params.sessionId,
+            userPrompt: prompt,
+            engine: 'council_pro',
+            routingPolicy,
+            responseLength: params.responseLength,
+            continuationOfTurnId,
+            masterAnswer: partial,
+            completionOutcome: 'stopped',
+            status: 'stopped',
+          });
+        }
+        return {
+          ok: false,
+          cancelled: true,
+          response: partial || undefined,
+          completionOutcome: 'stopped' as CompletionOutcome,
+          continuationOfTurnId,
+          error: turn.error || 'Query stopped by user.',
+          code: 'ABORTED',
+          queryId,
+          sessionId: params.sessionId,
+        };
       }
 
       if (turn.status === 'error') {
-        return { ok: false, error: turn.error || 'All council members failed.', queryId, sessionId: params.sessionId };
+        return { ok: false, error: turn.error || 'All council members failed.', completionOutcome: 'error' as CompletionOutcome, queryId, sessionId: params.sessionId };
       }
 
       response = turn.masterAnswer;
@@ -1259,6 +1328,8 @@ handleRendererRequest('omni:query', async (_event, params: {
       resolvedModelLabel = turn.resolvedModelLabel || 'Council Synthesis';
       resolvedProvider = turn.resolvedProvider || (routingPolicy === 'local_only' ? 'ollama' : 'groq');
       degraded = turn.quorum.includes('degraded');
+      finishReason = turn.finishReason;
+      completionOutcome = turn.completionOutcome || 'completed';
 
       if (creditReservation.reserved) {
         stripeBilling.settleCredit(queryId);
@@ -1273,8 +1344,12 @@ handleRendererRequest('omni:query', async (_event, params: {
           userPrompt: prompt,
           engine: 'council_pro',
           routingPolicy,
+          responseLength: params.responseLength,
+          continuationOfTurnId,
           resolvedModelLabel,
           resolvedProvider,
+          finishReason,
+          completionOutcome,
           citations: contextBundle.citations,
           attachments: params.attachments,
           contextPreview: contextBundle.contextPreview || undefined,
@@ -1286,6 +1361,7 @@ handleRendererRequest('omni:query', async (_event, params: {
         messages: [...history, { role: 'user', content: effectivePrompt }],
         temperature: params.temperature,
         maxTokens: params.maxTokens,
+        responseLength: params.responseLength,
         routingPolicy,
         groqKey: keys.groqKey,
         openrouterKey: keys.openrouterKey,
@@ -1296,20 +1372,107 @@ handleRendererRequest('omni:query', async (_event, params: {
         customModelId: appSettings.customModelId,
         customIsPaid: Boolean(appSettings.customIsPaid),
         signal: controller.signal,
-        onDelta: (delta) => emit({ phase: 'delta', text: delta }),
+        onDelta: (delta) => {
+          streamedSoFar += delta;
+          emit({ phase: 'delta', text: delta });
+        },
       });
 
       if (controller.signal.aborted || result.code === 'ABORTED') {
         broadcastLog(`[OmniFree Router] Query cancelled by user.\n`);
-        return { ok: false, cancelled: true, error: 'Query stopped by user.', code: 'ABORTED', queryId, sessionId: params.sessionId };
+        const partial = (result.content || streamedSoFar).trimEnd();
+        if (params.sessionId) {
+          sessionManager.appendTurn(params.sessionId, {
+            id: `turn-${queryId}`,
+            runId: queryId,
+            sessionId: params.sessionId,
+            engine: params.engine,
+            routingPolicy,
+            responseLength: params.responseLength,
+            effectiveMaxTokens: result.effectiveMaxTokens,
+            continuationOfTurnId,
+            resolvedModelLabel: result.name,
+            resolvedProvider: result.provider,
+            timestamp: new Date().toISOString(),
+            userPrompt: prompt,
+            depthMode,
+            leadModel: 'chatgpt',
+            masterAnswer: partial,
+            consensusScore: 0,
+            quorum: '0/1',
+            contributions: [],
+            usage: result.usage,
+            finishReason: result.finishReason,
+            completionOutcome: 'stopped',
+            latencyMs: result.latencyMs,
+            status: 'stopped',
+          });
+        }
+        return {
+          ok: false,
+          cancelled: true,
+          response: partial || undefined,
+          completionOutcome: 'stopped' as CompletionOutcome,
+          finishReason: result.finishReason,
+          effectiveMaxTokens: result.effectiveMaxTokens,
+          continuationOfTurnId,
+          error: 'Query stopped by user.',
+          code: 'ABORTED',
+          queryId,
+          sessionId: params.sessionId,
+        };
       }
 
       if (!result.ok) {
         broadcastLog(`[OmniFree Router] Error: ${result.error}\n`);
-        return { ok: false, error: result.error, code: result.code, queryId, sessionId: params.sessionId };
+        const partial = (result.content || streamedSoFar).trimEnd();
+        const outcome: CompletionOutcome =
+          result.completionOutcome ||
+          (result.code === 'TIMEOUT' ? 'timeout' : partial ? 'interrupted' : 'error');
+        if (params.sessionId && (partial.length > 0 || outcome === 'timeout' || outcome === 'interrupted')) {
+          sessionManager.appendTurn(params.sessionId, {
+            id: `turn-${queryId}`,
+            runId: queryId,
+            sessionId: params.sessionId,
+            engine: params.engine,
+            routingPolicy,
+            responseLength: params.responseLength,
+            effectiveMaxTokens: result.effectiveMaxTokens,
+            continuationOfTurnId,
+            resolvedModelLabel: result.name,
+            resolvedProvider: result.provider,
+            timestamp: new Date().toISOString(),
+            userPrompt: prompt,
+            depthMode,
+            leadModel: 'chatgpt',
+            masterAnswer: partial,
+            consensusScore: 0,
+            quorum: '0/1',
+            contributions: [],
+            usage: result.usage,
+            estimatedCostUsd: result.estimatedCostUsd || undefined,
+            finishReason: result.finishReason,
+            completionOutcome: outcome,
+            latencyMs: result.latencyMs,
+            status: 'error',
+            error: result.error,
+          });
+        }
+        return {
+          ok: false,
+          response: partial || undefined,
+          error: result.error,
+          code: result.code,
+          completionOutcome: outcome,
+          finishReason: result.finishReason,
+          effectiveMaxTokens: result.effectiveMaxTokens,
+          continuationOfTurnId,
+          queryId,
+          sessionId: params.sessionId,
+        };
       }
 
-      response = result.content;
+      response = normalizeFenceContinuation(result.content, continuationOpenFenceLang);
       latencyMs = result.latencyMs;
       usage = result.usage;
       resolvedModelLabel = result.name;
@@ -1318,10 +1481,15 @@ handleRendererRequest('omni:query', async (_event, params: {
       quorum = '1/1';
       consensusScore = degraded ? 80 : 100;
       estimatedCostUsd = result.estimatedCostUsd || 0;
+      finishReason = result.finishReason;
+      completionOutcome = result.completionOutcome || 'completed';
+      effectiveMaxTokens = result.effectiveMaxTokens;
       contributions = [{
         providerId: 'chatgpt',
         name: result.name,
         response,
+        finishReason,
+        completionOutcome,
         latencyMs,
       }];
 
@@ -1336,6 +1504,9 @@ handleRendererRequest('omni:query', async (_event, params: {
           sessionId: params.sessionId,
           engine: params.engine,
           routingPolicy,
+          responseLength: params.responseLength,
+          effectiveMaxTokens,
+          continuationOfTurnId,
           resolvedModelLabel,
           resolvedProvider,
           timestamp: new Date().toISOString(),
@@ -1351,14 +1522,16 @@ handleRendererRequest('omni:query', async (_event, params: {
           contextPreview: contextBundle.contextPreview || undefined,
           usage,
           estimatedCostUsd: estimatedCostUsd || undefined,
+          finishReason,
+          completionOutcome,
           latencyMs,
           status: 'completed',
         });
       }
     }
 
-    broadcastLog(`[OmniFree Router] ${resolvedModelLabel} responded in ${latencyMs} ms.\n`);
-    emit({ phase: 'done', ok: true, text: response });
+    broadcastLog(`[OmniFree Router] ${resolvedModelLabel} responded in ${latencyMs} ms (${completionOutcome}${finishReason ? `/${finishReason}` : ''}).\n`);
+    emit({ phase: 'done', ok: true, text: response, finishReason, completionOutcome });
 
     return {
       ok: true,
@@ -1368,6 +1541,11 @@ handleRendererRequest('omni:query', async (_event, params: {
       resolvedModelLabel,
       resolvedProvider,
       routingPolicy,
+      responseLength: params.responseLength,
+      effectiveMaxTokens,
+      finishReason,
+      completionOutcome,
+      continuationOfTurnId,
       latencyMs,
       quorum,
       consensusScore,
@@ -1380,12 +1558,30 @@ handleRendererRequest('omni:query', async (_event, params: {
     };
   } catch (err: any) {
     if (controller.signal.aborted) {
-      return { ok: false, cancelled: true, error: 'Query stopped by user.', code: 'ABORTED', queryId, sessionId: params.sessionId };
+      return {
+        ok: false,
+        cancelled: true,
+        response: streamedSoFar || undefined,
+        completionOutcome: 'stopped' as CompletionOutcome,
+        continuationOfTurnId,
+        error: 'Query stopped by user.',
+        code: 'ABORTED',
+        queryId,
+        sessionId: params.sessionId,
+      };
     }
     const message = String(err?.message || err);
     broadcastLog(`[OmniFree Router] Error: ${message}\n`);
-    emit({ phase: 'error', ok: false, text: message });
-    return { ok: false, error: message, queryId, sessionId: params.sessionId };
+    emit({ phase: 'error', ok: false, text: message, completionOutcome: 'error' });
+    return {
+      ok: false,
+      response: streamedSoFar || undefined,
+      error: message,
+      completionOutcome: 'error' as CompletionOutcome,
+      continuationOfTurnId,
+      queryId,
+      sessionId: params.sessionId,
+    };
   } finally {
     if (creditReservation.reserved) {
       stripeBilling.releaseCredit(queryId);
@@ -1705,6 +1901,8 @@ handleRendererRequest('council:review-answer', async (_event, params: {
       resolvedModelLabel: storedTurn.resolvedModelLabel,
       resolvedProvider: storedTurn.resolvedProvider,
       routingPolicy,
+      finishReason: storedTurn.finishReason,
+      completionOutcome: storedTurn.completionOutcome,
       latencyMs: storedTurn.latencyMs,
       quorum: storedTurn.quorum,
       consensusScore: storedTurn.consensusScore,

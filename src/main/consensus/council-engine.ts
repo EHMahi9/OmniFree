@@ -9,7 +9,14 @@ import {
   type ModelKey,
   type RoutingPolicy,
 } from '../../shared/models';
-import type { ConsensusDepthMode, CouncilTurn, ModelContribution, UniversalChatSession } from '../../shared/types';
+import type {
+  CompletionOutcome,
+  ConsensusDepthMode,
+  CouncilTurn,
+  ModelContribution,
+  ResponseLengthMode,
+  UniversalChatSession,
+} from '../../shared/types';
 import { FastApiManager } from '../providers/api-manager';
 import type { ChatMessage } from '../providers/http-client';
 
@@ -17,6 +24,7 @@ export interface CouncilEngineOptions {
   prompt: string;
   history?: ChatMessage[];
   depthMode: ConsensusDepthMode;
+  responseLength?: ResponseLengthMode;
   leadModelKey?: string | null;
   memberKeys?: Array<string | null | undefined>;
   sessionId?: string;
@@ -230,8 +238,19 @@ export class CouncilEngine {
       }
 
       const finalAnswer = reviewed.ok ? reviewed.content : draftRes.content;
+      const effectiveFinishReason = reviewed.ok ? reviewed.finishReason : draftRes.finishReason;
+      const effectiveOutcome: CompletionOutcome =
+        (reviewed.ok ? reviewed.completionOutcome : draftRes.completionOutcome) || 'completed';
       const contributions: ModelContribution[] = [
-        { providerId: 'chatgpt', name: draftRes.name, response: draftRes.content, score: scoreFromText(draftRes.content, false), latencyMs: draftRes.latencyMs },
+        {
+          providerId: 'chatgpt',
+          name: draftRes.name,
+          response: draftRes.content,
+          score: scoreFromText(draftRes.content, false),
+          finishReason: draftRes.finishReason,
+          completionOutcome: draftRes.completionOutcome,
+          latencyMs: draftRes.latencyMs,
+        },
       ];
       this.emit(options, { phase: 'done', ok: true, text: finalAnswer });
       return {
@@ -249,6 +268,8 @@ export class CouncilEngine {
         routingPolicy: 'local_only',
         latencyMs: Date.now() - started,
         usage: reviewed.usage || draftRes.usage,
+        finishReason: effectiveFinishReason,
+        completionOutcome: effectiveOutcome,
         status: 'completed',
       };
     }
@@ -269,6 +290,7 @@ export class CouncilEngine {
           messages: [...history, { role: 'user', content: options.prompt }],
           systemPrompt: this.memberSystemPrompt(model.role, model.name),
           routingPolicy: options.routingPolicy,
+          responseLength: options.responseLength,
           groqKey: options.keys?.groqKey,
           openrouterKey: options.keys?.openrouterKey,
           signal: options.signal,
@@ -284,6 +306,8 @@ export class CouncilEngine {
         name: model.name,
         response: result.ok ? result.content : `[Unavailable: ${result.error || 'request failed'}]`,
         score: scoreFromText(result.content, failed),
+        finishReason: result.finishReason,
+        completionOutcome: result.completionOutcome,
         latencyMs: result.latencyMs,
       };
     });
@@ -383,9 +407,14 @@ export class CouncilEngine {
     }
 
     const degraded = failedCount > 0 || !synthesis.ok;
+    const fallbackBest = synthesis.ok ? null : this.fallbackSynthesisMember(memberResults);
     const masterAnswer = synthesis.ok
       ? synthesis.content
       : this.fallbackSynthesis(memberResults);
+    const completionOutcome: CompletionOutcome = synthesis.ok
+      ? synthesis.completionOutcome || 'completed'
+      : fallbackBest?.result.completionOutcome || 'completed';
+    const finishReason = synthesis.ok ? synthesis.finishReason : fallbackBest?.result.finishReason;
 
     const consensusScore = this.computeConsensusScore(contributions, successful.length, memberResults.length, degraded);
     if (degraded) quorum = `${successful.length}/${memberResults.length} (degraded)`;
@@ -421,6 +450,9 @@ export class CouncilEngine {
       latencyMs: Date.now() - started,
       usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
       routingPolicy: options.routingPolicy,
+      responseLength: options.responseLength,
+      finishReason,
+      completionOutcome,
       status: 'completed',
       error: degraded && !synthesis.ok ? synthesis.error : undefined,
     };
@@ -546,6 +578,8 @@ export class CouncilEngine {
           response: res.content,
           critique: parsed.reviewerDiff.join('; '),
           score: 9.0,
+          finishReason: res.finishReason,
+          completionOutcome: res.completionOutcome,
           latencyMs: res.latencyMs,
         },
       ],
@@ -555,6 +589,8 @@ export class CouncilEngine {
       reviewerDiff: parsed.reviewerDiff,
       uncertainties: parsed.uncertainties,
       usage: res.usage,
+      finishReason: res.finishReason,
+      completionOutcome: res.completionOutcome || 'completed',
       latencyMs,
       status: 'completed',
     };
@@ -647,6 +683,7 @@ export class CouncilEngine {
       systemPrompt:
         'You are the OmniFree Council synthesizer. Produce one accurate, actionable answer. Prefer correctness over verbosity. If members disagree, explain the tradeoff briefly.',
       routingPolicy: options.routingPolicy,
+      responseLength: options.responseLength,
       groqKey: options.keys?.groqKey,
       openrouterKey: options.keys?.openrouterKey,
       signal: options.signal,
@@ -656,10 +693,14 @@ export class CouncilEngine {
     });
   }
 
-  private fallbackSynthesis(memberResults: Array<{ model: ReturnType<typeof getModel>; result: any }>): string {
-    const best = memberResults
+  private fallbackSynthesisMember(memberResults: Array<{ model: ReturnType<typeof getModel>; result: any }>) {
+    return memberResults
       .filter((m) => m.result.ok)
       .sort((a, b) => (b.result.content?.length || 0) - (a.result.content?.length || 0))[0];
+  }
+
+  private fallbackSynthesis(memberResults: Array<{ model: ReturnType<typeof getModel>; result: any }>): string {
+    const best = this.fallbackSynthesisMember(memberResults);
     if (!best) return 'All council members failed. Check API keys and model availability in Settings → Model APIs.';
     return `## Best Available Answer (Degraded Synthesis)\n\n${best.result.content}\n\n---\n_Source: ${best.model.name}. Synthesis was unavailable, so OmniFree returned the strongest member response._`;
   }

@@ -8,14 +8,16 @@ import {
   isCustomEngine,
   isOllamaEngine,
   isPolicyAllowed,
+  resolveEffectiveMaxTokens,
   resolveModelKey,
   type LegacyEngineAlias,
   type ModelDefinition,
   type ModelKey,
   type ModelProvider,
+  type ResponseLengthMode,
   type RoutingPolicy,
 } from '../../shared/models';
-import type { OllamaStatus } from '../../shared/types';
+import type { CompletionOutcome, OllamaStatus } from '../../shared/types';
 import { GroqProvider } from './groq-provider';
 import { OpenRouterProvider } from './openrouter-provider';
 import { OllamaProvider, normalizeOllamaBaseUrl } from './ollama-provider';
@@ -32,6 +34,7 @@ export interface ModelQueryOptions {
   systemPrompt?: string;
   temperature?: number;
   maxTokens?: number;
+  responseLength?: ResponseLengthMode;
   routingPolicy?: RoutingPolicy;
   groqKey?: string;
   openrouterKey?: string;
@@ -55,6 +58,9 @@ export interface ModelQueryResult {
   latencyMs: number;
   usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
   estimatedCostUsd?: number;
+  finishReason?: string;
+  completionOutcome?: CompletionOutcome;
+  effectiveMaxTokens?: number;
   error?: string;
   code?: ApiErrorCode;
   usedFallback?: boolean;
@@ -319,11 +325,12 @@ export class FastApiManager {
         }
       }
 
+      const localMaxTokens = options.maxTokens ?? 4096;
       const localResult = await this.ollama.complete({
         model: modelTag,
         messages,
         temperature: options.temperature ?? 0.4,
-        maxTokens: options.maxTokens ?? 4096,
+        maxTokens: localMaxTokens,
         baseUrl: validatedOllamaUrl,
         requireLoopback,
         signal: options.signal,
@@ -333,12 +340,16 @@ export class FastApiManager {
       if (options.signal?.aborted || localResult.code === 'ABORTED') {
         return {
           ok: false,
-          content: '',
+          content: localResult.content || '',
           modelKey: `ollama:${modelTag}`,
           modelId: modelTag,
           provider: 'ollama',
           name: `${modelTag} (Ollama Local)`,
           latencyMs: localResult.latencyMs,
+          usage: localResult.usage,
+          finishReason: localResult.finishReason,
+          completionOutcome: 'stopped',
+          effectiveMaxTokens: localMaxTokens,
           error: 'Request aborted by user.',
           code: 'ABORTED',
         };
@@ -354,6 +365,9 @@ export class FastApiManager {
           name: `${modelTag} (Ollama Local)`,
           latencyMs: localResult.latencyMs,
           usage: localResult.usage,
+          finishReason: localResult.finishReason,
+          completionOutcome: localResult.completionOutcome || 'completed',
+          effectiveMaxTokens: localMaxTokens,
           usedFallback: false,
           warnings: [],
         };
@@ -361,12 +375,16 @@ export class FastApiManager {
 
       return {
         ok: false,
-        content: '',
+        content: localResult.content || '',
         modelKey: `ollama:${modelTag}`,
         modelId: modelTag,
         provider: 'ollama',
         name: `${modelTag} (Ollama Local)`,
         latencyMs: localResult.latencyMs,
+        usage: localResult.usage,
+        finishReason: localResult.finishReason,
+        completionOutcome: localResult.completionOutcome || (localResult.code === 'TIMEOUT' ? 'timeout' : 'error'),
+        effectiveMaxTokens: localMaxTokens,
         error: localResult.error || (localResult.ok ? 'Local model returned an empty answer.' : 'Ollama request failed.'),
         code: localResult.code || 'NETWORK',
       };
@@ -406,13 +424,14 @@ export class FastApiManager {
         };
       }
 
+      const customMaxTokens = options.maxTokens ?? 4096;
       const customRes = await this.custom.complete({
         baseUrl: targetBase,
         apiKey: options.customApiKey,
         model: targetModel,
         messages,
         temperature: options.temperature ?? 0.5,
-        maxTokens: options.maxTokens ?? 4096,
+        maxTokens: customMaxTokens,
         requireLoopback,
         signal: options.signal,
         onDelta: options.onDelta,
@@ -421,12 +440,16 @@ export class FastApiManager {
       if (options.signal?.aborted || customRes.code === 'ABORTED') {
         return {
           ok: false,
-          content: '',
+          content: customRes.content || '',
           modelKey: `custom:${targetModel}`,
           modelId: targetModel,
           provider: 'custom',
           name: targetModel || 'Custom Endpoint',
           latencyMs: customRes.latencyMs,
+          usage: customRes.usage,
+          finishReason: customRes.finishReason,
+          completionOutcome: 'stopped',
+          effectiveMaxTokens: customMaxTokens,
           error: 'Request aborted by user.',
           code: 'ABORTED',
         };
@@ -442,6 +465,9 @@ export class FastApiManager {
           name: `${targetModel} (Custom Endpoint)`,
           latencyMs: customRes.latencyMs,
           usage: customRes.usage,
+          finishReason: customRes.finishReason,
+          completionOutcome: customRes.completionOutcome || 'completed',
+          effectiveMaxTokens: customMaxTokens,
           usedFallback: false,
           warnings: [],
         };
@@ -449,12 +475,16 @@ export class FastApiManager {
 
       return {
         ok: false,
-        content: '',
+        content: customRes.content || '',
         modelKey: `custom:${targetModel}`,
         modelId: targetModel,
         provider: 'custom',
         name: targetModel || 'Custom Endpoint',
         latencyMs: customRes.latencyMs,
+        usage: customRes.usage,
+        finishReason: customRes.finishReason,
+        completionOutcome: customRes.completionOutcome || (customRes.code === 'TIMEOUT' ? 'timeout' : 'error'),
+        effectiveMaxTokens: customMaxTokens,
         error: customRes.error || (customRes.ok ? 'Custom endpoint returned an empty answer.' : 'Custom request failed.'),
         code: customRes.code || 'NETWORK',
       };
@@ -540,11 +570,12 @@ export class FastApiManager {
         continue;
       }
 
+      const effectiveMaxTokens = resolveEffectiveMaxTokens(model, options.maxTokens, options.responseLength);
       const promptChars = messages.reduce((sum, m) => sum + (m.content?.length || 0), 0);
       const spendReservation = this.spendGuard.reserveForRequest({
         modelKey: key,
         promptChars,
-        maxTokens: options.maxTokens ?? model.maxTokens,
+        maxTokens: effectiveMaxTokens,
       });
       if (!spendReservation.allowed) {
         const message = spendReservation.error || 'Estimated monthly cloud spend cap reached.';
@@ -565,7 +596,7 @@ export class FastApiManager {
           model: model.modelId,
           messages,
           temperature: options.temperature ?? model.temperature,
-          maxTokens: options.maxTokens ?? model.maxTokens,
+          maxTokens: effectiveMaxTokens,
           apiKey,
           signal: options.signal,
           onDelta: index === 0 ? options.onDelta : undefined,
@@ -583,8 +614,37 @@ export class FastApiManager {
             latencyMs: result.latencyMs,
             usage: result.usage,
             estimatedCostUsd: estimatedCostUsd || undefined,
+            finishReason: result.finishReason,
+            completionOutcome: result.completionOutcome || 'completed',
+            effectiveMaxTokens,
             usedFallback: index > 0,
             warnings,
+          };
+        }
+
+        // Preserve partial text if an active stream was interrupted, timed out, or stopped mid-response.
+        if (!result.ok && result.content && result.content.trim().length > 0) {
+          estimatedCostUsd = this.spendGuard.settle(spendReservation.reservationId, result.usage);
+          return {
+            ok: false,
+            content: result.content,
+            modelKey: key,
+            modelId: result.model || model.modelId,
+            provider: model.provider,
+            name: model.name,
+            latencyMs: result.latencyMs,
+            usage: result.usage,
+            estimatedCostUsd: estimatedCostUsd || undefined,
+            finishReason: result.finishReason,
+            completionOutcome:
+              options.signal?.aborted || result.code === 'ABORTED'
+                ? 'stopped'
+                : result.completionOutcome || (result.code === 'TIMEOUT' ? 'timeout' : 'interrupted'),
+            effectiveMaxTokens,
+            usedFallback: index > 0,
+            warnings,
+            error: result.error || 'Response interrupted before completion.',
+            code: options.signal?.aborted ? 'ABORTED' : result.code || 'NETWORK',
           };
         }
       } finally {

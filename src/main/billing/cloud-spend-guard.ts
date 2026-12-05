@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { getModel, isModelKey } from '../../shared/models';
+import { getModel, isModelKey, resolveEffectiveMaxTokens, type ResponseLengthMode } from '../../shared/models';
 
 export interface CloudSpendSnapshot {
   monthlyCapUsd: number;
@@ -96,6 +96,7 @@ export class CloudSpendGuard {
     modelKey: string;
     promptChars?: number;
     maxTokens?: number;
+    responseLength?: ResponseLengthMode;
   }): SpendReservationResult {
     this.rolloverMonthIfNeeded();
     if (!isModelKey(options.modelKey)) {
@@ -110,7 +111,7 @@ export class CloudSpendGuard {
     }
 
     const estPromptTokens = Math.max(64, Math.ceil((options.promptChars || 400) / 4));
-    const estMaxOut = Math.max(256, Math.min(options.maxTokens ?? model.maxTokens, model.maxTokens));
+    const estMaxOut = resolveEffectiveMaxTokens(model, options.maxTokens, options.responseLength);
     const ceilingUsd = Number((((estPromptTokens + estMaxOut) / 1_000_000) * DEFAULT_PAID_RATE_PER_1M_TOKENS_USD).toFixed(6));
 
     let inFlight = 0;
