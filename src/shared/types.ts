@@ -24,19 +24,28 @@ export type OmniEngine =
   | 'council_pro'
   | 'ollama'
   | `ollama:${string}`
+  | 'custom'
+  | `custom:${string}`
   | 'llama70b'
   | 'qwencoder'
   | 'deepseek_r1'
   | 'gpt-oss-120b'
   | 'gpt-oss-20b'
   | 'nemotron-ultra'
+  | 'nemotron-3.5-super'
+  | 'nemotron-3.5-lightning'
+  | 'nemotron-nano-reasoning'
   | 'gemma-31b'
+  | 'gemma-26b'
+  | 'ernie-5.5-flash'
   | 'qwen3-coder'
   | 'deepseek-r1-0528'
-  | 'deepseek-v4-flash';
+  | 'deepseek-v4-flash'
+  | 'deepseek-v4.1-flash';
 
 export type RoutingPolicy = 'local_only' | 'free_cloud' | 'paid_cloud';
-export type RuntimeProvider = 'groq' | 'openrouter' | 'ollama';
+export type RuntimeProvider = 'groq' | 'openrouter' | 'ollama' | 'custom';
+export type CustomProviderPresetId = 'nvidia_nim' | 'github_models' | 'deepseek_direct' | 'custom';
 
 export interface OllamaModelInfo {
   id: string;
@@ -418,6 +427,10 @@ export interface UniversalAppSettings {
   routingPolicy?: RoutingPolicy;
   ollamaBaseUrl?: string;
   ollamaModel?: string;
+  customProviderPreset?: CustomProviderPresetId;
+  customBaseUrl?: string;
+  customModelId?: string;
+  customIsPaid?: boolean;
   monthlyCloudCapUsd?: number;
   monthlyCloudSpendUsd?: number;
   monthlyCloudUsageMonth?: string;
@@ -425,10 +438,13 @@ export interface UniversalAppSettings {
   projectWorkspace?: string;
   groqApiKey?: string;
   openrouterApiKey?: string;
+  customApiKey?: string;
   groqApiKeyConfigured?: boolean;
   openrouterApiKeyConfigured?: boolean;
+  customApiKeyConfigured?: boolean;
   groqApiKeyMask?: string;
   openrouterApiKeyMask?: string;
+  customApiKeyMask?: string;
   secretStorageStatus?: SecretStorageStatus;
   googleUser?: {
     name: string;
@@ -574,9 +590,10 @@ export interface IElectronAPI {
   sessionRename?: (id: string, newTitle: string) => Promise<boolean>;
   settingsGet?: () => Promise<UniversalAppSettings>;
   settingsSet?: (settings: Partial<UniversalAppSettings>) => Promise<UniversalAppSettings>;
-  settingsTestProvider?: (provider: RuntimeProvider, apiKey?: string, baseUrl?: string) => Promise<ProviderTestResult>;
-  modelsGetAvailability?: (keys?: { groqKey?: string; openrouterKey?: string; ollamaBaseUrl?: string }) => Promise<ModelAvailabilityInfo[]>;
+  settingsTestProvider?: (provider: RuntimeProvider, apiKey?: string, baseUrl?: string, modelId?: string) => Promise<ProviderTestResult>;
+  modelsGetAvailability?: (keys?: { groqKey?: string; openrouterKey?: string; ollamaBaseUrl?: string; customApiKey?: string; customBaseUrl?: string; customModelId?: string }) => Promise<ModelAvailabilityInfo[]>;
   ollamaCheckStatus?: (baseUrl?: string) => Promise<OllamaStatus>;
+  ollamaPullModel?: (modelName: string, baseUrl?: string) => Promise<{ ok: boolean; model?: string; status?: string; error?: string }>;
   workspaceGetProject?: () => Promise<WorkspaceProjectSummary | null>;
   workspaceOpenProject?: () => Promise<WorkspaceProjectSummary | null>;
   workspaceSetProject?: (dirPath: string | null) => Promise<WorkspaceProjectSummary | null>;

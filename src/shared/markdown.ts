@@ -13,6 +13,7 @@ export type MarkdownBlock =
   | { type: 'list'; ordered: boolean; items: InlineToken[][] }
   | { type: 'code'; lang: string; code: string; unclosed?: boolean }
   | { type: 'table'; headers: InlineToken[][]; rows: InlineToken[][][] }
+  | { type: 'think'; content: string; unclosed?: boolean }
   | { type: 'hr' };
 
 const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
@@ -137,6 +138,7 @@ function isBlockStart(lines: string[], idx: number): boolean {
   const line = lines[idx];
   const trimmed = line.trim();
   if (!trimmed) return true;
+  if (/^<think>/i.test(trimmed)) return true;
   if (/^```/.test(trimmed)) return true;
   if (/^#{1,6}\s+/.test(trimmed)) return true;
   if (/^>\s?/.test(trimmed)) return true;
@@ -163,6 +165,46 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
 
     if (!trimmed) {
       i += 1;
+      continue;
+    }
+
+    // Reasoning trace block emitted by DeepSeek-R1 (<think>...</think>)
+    if (/^<think>/i.test(trimmed)) {
+      const thinkLines: string[] = [];
+      let closed = false;
+      const afterOpen = trimmed.replace(/^<think>/i, '');
+      if (afterOpen) {
+        const closeInline = afterOpen.indexOf('</think>');
+        if (closeInline !== -1) {
+          thinkLines.push(afterOpen.slice(0, closeInline));
+          closed = true;
+          const tail = afterOpen.slice(closeInline + '</think>'.length).trim();
+          blocks.push({ type: 'think', content: thinkLines.join('\n').trim(), unclosed: false });
+          i += 1;
+          if (tail) blocks.push(...parseMarkdown(tail));
+          continue;
+        }
+        thinkLines.push(afterOpen);
+      }
+      i += 1;
+      while (i < lines.length) {
+        const cur = lines[i];
+        const closeIdx = cur.toLowerCase().indexOf('</think>');
+        if (closeIdx !== -1) {
+          const before = cur.slice(0, closeIdx);
+          if (before.trim()) thinkLines.push(before);
+          closed = true;
+          i += 1;
+          break;
+        }
+        thinkLines.push(cur);
+        i += 1;
+      }
+      blocks.push({
+        type: 'think',
+        content: thinkLines.join('\n').trim(),
+        unclosed: !closed,
+      });
       continue;
     }
 
